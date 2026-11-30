@@ -6,4 +6,4 @@
 - Проверены metadata репозитория, открытые/закрытые PR и список веток через GitHub API.
 - Зафиксированы PR #153 и #143 как незавершённые; удаление веток не выполнялось.
 - Репозиторий/роутер не подключались; D2K/DoQ/Keenetic не изменялись.
-- Полный аудит workflows/releases/tags/Telegram trigger — НЕ ПРОВЕРЕНО.
+- Полный аудит workflows/releases/tags/private messaging trigger — НЕ ПРОВЕРЕНО.
