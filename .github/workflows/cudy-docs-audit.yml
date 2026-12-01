@@ -1,0 +1,32 @@
+name: Cudy docs audit
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - ".github/workflows/cudy-docs-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate required audit documents
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in docs/INVENTORY.md docs/RELEASE_PIPELINE.md docs/PROGRESS.md docs/DECISIONS.md docs/HUMAN_TASKS.md docs/TEST_RESULTS.md docs/FEEDBACK.md; do
+            test -s "$f"
+          done
+      - name: Reject obvious secret material
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -RInE 'BEGIN (RSA|OPENSSH|EC|PRIVATE) KEY|ghp_[A-Za-z0-9]{20,}|xox[baprs]-|bot[0-9]{8,}:[A-Za-z0-9_-]{20,}' docs .github 2>/dev/null; then
+            echo "Potential secret-like material found in docs/workflows"
+            exit 1
+          fi
