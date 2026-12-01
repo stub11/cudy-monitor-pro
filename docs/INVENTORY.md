@@ -37,3 +37,9 @@
 
 - Для текущего коммита ветки шага 0 фактические runs: `Public content safety` — `failure` (run 581), `ARM64 sensor test build` — `skipped` (run 41).
 - Это не PASS; PR #155 оставлен без merge. Причина failure не изменяет границы: роутер, OTA, Telegram и D2K/DoQ не затрагивались.
+
+
+### Причина CI-блокера (зафиксировано по job log)
+
+- В run 46546753936 job `privacy-and-docs` остановилась на шаге `Check public files for accidental personal data and known token patterns` с conclusion `failure`; последующие проверки были skipped.
+- Это блокер публичной безопасности документации. Не считать PR #155 готовым к merge, не обходить проверку отключением workflow и не раскрывать содержимое потенциально чувствительных совпадений.
