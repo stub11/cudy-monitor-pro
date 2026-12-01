@@ -22,11 +22,12 @@
 - Последний доступный commit основной ветки: `8a3883cacb2ad18af28778149c215c3cc050741c` (`Reduce storage from browser screenshot artifacts (#154)`).
 - PR #153 (1.2.27), #143 и #155 сохранены; живые ветки и незавершённые PR не удалялись.
 - Новые релизы, OTA, внешние публикации и подключения к роутеру не выполнялись.
-- Для исправленного docs-only head `f4d35214829137dfb02bb60826efa67f7047dee0`:
-  - `Public content safety` — success (run 46584402814).
-  - `ARM64 sensor test build` — skipped (run 46584402844).
+- Для head `d55c7cab54c4c0908095e92aaed026e3868736a7`:
+  - `Public content safety` — success (run 46591392036).
+  - `ARM64 sensor test build` — skipped (run 46591392072).
+- Причина skipped установлена чтением workflow `.github/workflows/arm64-sensor-test.yml`: job имеет условие только для `fix/hwmon-temperature-mt7621`; ветка PR #155 `docs/step0-inventory-20261130` намеренно не входит в этот предикат. Это ожидаемый skip, а не зелёная проверка ARM64.
 - Это не полный зелёный CI для Cudy PR #155: skipped-job не считается PASS, поэтому PR не сливается.
-- Следующий безопасный шаг — отдельный фактический запуск/проверка ARM64 sensor test build без изменения релизного процесса; до него статус остаётся НЕ ПРОВЕРЕНО.
+- Следующий безопасный шаг — проверка ARM64 sensor test build на предназначенной рабочей ветке `fix/hwmon-temperature-mt7621` или отдельном PR с тем же head; менять условие workflow только ради документационного PR запрещено.
 
 ## Ограничения
 
