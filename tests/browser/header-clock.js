@@ -11,6 +11,8 @@ async function verify(engine,label){
   const interval=page.locator('#refreshstatus');
   await clock.waitFor();
   assert.match(await clock.textContent(),/^\d{2}:\d{2}:\d{2}$/,label+' should show a formatted local clock');
+  const date=page.locator('#localdate');
+  assert.match(await date.textContent(),/^\d{2}\.\d{2}\.\d{4}$/,label+' should show a local date');
   assert.equal(await interval.textContent(),'2 с',label+' default polling badge');
   const first=await clock.textContent();
   await page.waitForTimeout(1250);
@@ -20,6 +22,9 @@ async function verify(engine,label){
   const toggle=page.locator('#menutoggle');
   if(await toggle.isVisible())await toggle.click();
   await page.locator('nav button[data-page="settings"]').click();
+  const navButton=page.locator('nav button[data-page="settings"]');
+  assert.equal(await navButton.getAttribute('aria-current'),'page',label+' active nav item is announced');
+  assert.equal(await page.evaluate(()=>document.activeElement&&document.activeElement.id),'viewtitle',label+' focus moves to page title');
   await page.locator('#pollseconds').selectOption('5');
   assert.equal(await interval.textContent(),'5 с',label+' badge updates immediately');
   const values=await page.evaluate(()=>{
