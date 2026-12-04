@@ -692,9 +692,10 @@ fn discover_services_in(dir:&str,manager:&'static str)->Vec<ServiceInfo>{
         let candidates=process_candidates(procs.clone(),slug.as_str());
         let pids=pids_for_candidates(&candidates);
         let name_for_ui=match &procs{Some(list)=>list.split_whitespace().next().unwrap_or(slug.as_str()).to_string(),None=>slug.clone()};
+        let category=service_category(&slug,&desc);
         out.push(ServiceInfo{
             id:slug.clone(),name:name_for_ui,desc,
-            category:service_category(&slug,&desc),manager,script:path,
+            category,manager,script:path,
             running:!pids.is_empty(),enabled,daemon,
             protected:service_protected(&slug),pids
         });
