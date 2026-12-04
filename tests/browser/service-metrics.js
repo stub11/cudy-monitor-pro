@@ -18,27 +18,36 @@ async function check(engine,label){
     renderServiceState(source,false);
     const row=()=>document.querySelector('tr[data-service-row="d2k"]');
     const first=row();
-    const text=first?.textContent||'';
+    const cells=first?[...first.children].map(cell=>cell.textContent.trim()):[];
     const controlActions=document.querySelectorAll('[data-action="start"],[data-action="stop"],[data-action="restart"],[data-action="toggle-autostart"]').length;
     renderServiceState(source,false);
+    const stopped=document.querySelector('tr[data-service-row="doqd"]');
     return {
-      text,
+      cells,
       same:row()===first,
       controlActions,
       logButtons:document.querySelectorAll('tr[data-service-row] [data-action="logs"]').length,
       rows:document.querySelectorAll('tr[data-service-row]').length,
-      stopped:document.querySelector('tr[data-service-row="doqd"]')?.textContent||'',
+      stoppedCells:stopped?[...stopped.children].map(cell=>cell.textContent.trim()):[],
+      stoppedProtected:/защищена/.test(stopped?.textContent||''),
       overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth
     };
   });
-  assert.match(result.text,/PID 812/,label+' service PID');
-  assert.match(result.text,/2 ч\. 0 мин\./,label+' service uptime');
-  assert.match(result.text,/Работает/,label+' service state');
+  assert.ok(result.cells.length>=5,label+' service row has five cells');
+  assert.match(result.cells[0],/d2k/,label+' service name cell');
+  assert.match(result.cells[1],/Работает/,label+' service state cell');
+  assert.match(result.cells[1],/2 ч\. 0 мин\./,label+' service uptime cell');
+  assert.match(result.cells[2],/812/,label+' service PID cell');
+  assert.match(result.cells[2],/2 проц\./,label+' service process count cell');
+  assert.match(result.cells[3],/Включён/,label+' autostart cell');
+  assert.match(result.cells[4],/Логи/,label+' log action cell');
   assert.ok(result.same,label+' service rows must not be recreated on identical polls');
   assert.equal(result.controlActions,0,label+' control actions are disabled by default');
   assert.equal(result.logButtons,2,label+' log button stays available without control permission');
   assert.equal(result.rows,2,label+' every discovered service gets a row');
-  assert.match(result.stopped,/Остановлена/,label+' stopped service state');
+  assert.match(result.stoppedCells[1],/Остановлена/,label+' stopped service state');
+  assert.equal(result.stoppedCells[2],'—',label+' stopped service has no PID');
+  assert.ok(result.stoppedProtected,label+' protected service is marked');
   assert.ok(result.overflow<=2,label+' no mobile document horizontal overflow');
   console.log('PASS '+label+' service table');
  }finally{await browser.close();}
