@@ -12,14 +12,31 @@
     {name:"d2kd",pid:1050,mem:16,cpu:3.4},{name:"doqd",pid:895,mem:16,cpu:1.5},
     {name:"ndm",pid:420,mem:35,cpu:1.0},{name:"d2ktg",pid:1387,mem:10,cpu:0.8},
     {name:"nginx",pid:835,mem:7,cpu:0.3},{name:"cudy-monitor-pro",pid:2200,mem:1,cpu:0.1}],
-   services:[{name:"D2K",detected:true,installed:true},{name:"DoQ",detected:true,installed:true},{name:"KeenKit",detected:false,installed:true}]
+   services:[{name:"D2K",detected:true,installed:true},{name:"DoQ",detected:true,installed:true},{name:"KeenKit",detected:false,installed:true}],
+   service_actions_enabled:true
  };
+ const discovered=[
+  {id:'kmod_config',name:'kmod_config',desc:'kmod_config',category:'extra',manager:'entware',running:false,state:'oneshot',enabled:true,protected:false,daemon:false,pid:null,processes:0,ram_mb:0,cpu_pct:0,uptime_sec:null},
+  {id:'dropbear',name:'dropbear',desc:'dropbear',category:'network',manager:'entware',running:true,state:'running',enabled:true,protected:true,daemon:true,pid:815,processes:1,ram_mb:5.8,cpu_pct:0,uptime_sec:35012},
+  {id:'doqd',name:'doqd',desc:'DNS-over-QUIC forwarder',category:'d2k_doq',manager:'entware',running:true,state:'running',enabled:true,protected:true,daemon:true,pid:1180,processes:1,ram_mb:11.2,cpu_pct:0,uptime_sec:34997},
+  {id:'doq-web',name:'doq-web',desc:'keenetic-doq web service',category:'d2k_doq',manager:'entware',running:true,state:'running',enabled:true,protected:false,daemon:true,pid:1186,processes:1,ram_mb:10.9,cpu_pct:0,uptime_sec:34997},
+  {id:'lighttpd',name:'lighttpd',desc:'lighttpd',category:'extra',manager:'entware',running:false,state:'failed',enabled:true,protected:false,daemon:true,pid:null,processes:0,ram_mb:0,cpu_pct:0,uptime_sec:null},
+  {id:'cudy-monitor',name:'cudy-monitor-pro',desc:'Cudy Monitor Pro',category:'system',manager:'entware',running:true,state:'running',enabled:true,protected:true,daemon:true,pid:1262,processes:1,ram_mb:1,cpu_pct:0.2,uptime_sec:34986},
+  {id:'d2k',name:'d2k',desc:'d2k',category:'d2k_doq',manager:'entware',running:true,state:'running',enabled:true,protected:false,daemon:true,pid:2103,processes:4,ram_mb:55.7,cpu_pct:0,uptime_sec:20576}
+ ];
+ const servicesPayload={schema_version:1,manager:'entware',services:discovered};
  if(window.location.search.includes('openwrt=1')){
    data.platform='OpenWrt';
    data.wan_iface='wan';
    data.model='Generic OpenWrt Test Device';
    data.network=[{name:'wan',rx:1100000,tx:60000},{name:'br-lan',rx:800000,tx:50000},{name:'wlan0',rx:250000,tx:30000}];
    data.services=[{name:'D2K',detected:false,installed:false},{name:'DoQ',detected:false,installed:false},{name:'KeenKit',detected:false,installed:false}];
+   servicesPayload.manager='openwrt';
+   servicesPayload.services=[
+    {id:'dropbear',name:'dropbear',desc:'SSH server',category:'network',manager:'openwrt',running:true,state:'running',enabled:true,protected:true,daemon:true,pid:901,processes:1,ram_mb:4.2,cpu_pct:0,uptime_sec:86400},
+    {id:'network',name:'network',desc:'Network configuration',category:'network',manager:'openwrt',running:true,state:'running',enabled:true,protected:false,daemon:true,pid:1024,processes:1,ram_mb:2.1,cpu_pct:0.1,uptime_sec:86400},
+    {id:'cudy-monitor-pro',name:'cudy-monitor-pro',desc:'Cudy Monitor Pro',category:'system',manager:'openwrt',running:true,state:'running',enabled:true,protected:true,daemon:true,pid:2200,processes:1,ram_mb:1.1,cpu_pct:0.2,uptime_sec:3600}
+   ];
  }else{
    data.platform='KeeneticOS';
    data.model='Cudy WBR3000UAX';
@@ -29,7 +46,10 @@
  const original=window.fetch.bind(window);
  window.fetch=async function(url,options){
   const p=String(url);let payload;
-  if(p.includes("/api/status"))payload=data;
+  if(p.includes("/api/services"))payload=servicesPayload;
+  else if(p.includes("/api/service/action-status"))payload={action:null};
+  else if(p.includes("/api/service/"))payload={service:"mock",state:"ok",source:"mock",lines:["2026-12-04 10:00:00 mock log line"]};
+  else if(p.includes("/api/status"))payload=data;
   else if(p.includes("/api/network-history"))payload={interface:"eth2.4",max_points:150,interval_sec:2,points:traffic};
   else if(p.includes("/api/history"))payload={max_points:1080,interval_sec:10,points:samples};
   else if(p.includes("/api/logs"))payload={source:"monitor",max_events:80,events:[[0,"Монитор запущен"],[60,"Состояние системы нормально"]]};
