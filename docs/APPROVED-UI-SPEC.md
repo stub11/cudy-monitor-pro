@@ -1,8 +1,21 @@
 # Approved UI specification — Cudy Monitor Pro
-Approved: 2026-11-08. Primary reference: user-provided image 8237.png, size 1536x1024, SHA-256 89d5701f72b24358a9d26574c7e2db99f0b45cf29a7905362b7540732180331a.
+Approved: 2026-11-08, revised 2026-12-04. Primary references are pinned in
+`docs/references/approved-ui/` with SHA-256 in `manifest.json`:
+`monitor-pro-dashboard-1.3.0.png` (dashboard) and `monitor-pro-services-1.3.0.png` (service manager).
+The earlier user-provided `8237.png` (1536x1024,
+SHA-256 `89d5701f72b24358a9d26574c7e2db99f0b45cf29a7905362b7540732180331a`) stays as the
+historical origin of the visual style; it is not stored in this repository.
 
 ## Non-negotiable appearance
 Dark navy dashboard with luminous blue/cyan/purple/green accents, soft outlines, rounded cards, careful information hierarchy, desktop left sidebar, responsive mobile dashboard. Preserve existing functional capabilities; do not replace with mockups.
+
+## Layout of the approved dashboard
+Full-width status bar (router model, platform, panel address, uptime, alerts, shortcuts), a left
+sidebar with an "online" block and theme switch, six metric tiles in one row (internet, Wi-Fi,
+devices, CPU, RAM, Wi-Fi 5 GHz), then a traffic chart with period switch, system status with a
+service counter, event feed, device table, resource bars, storage, key services, notifications and
+quick actions. The service page keeps the same shell: search, category tabs with counters, a table
+with status, autostart switch and per-row actions, and a right-hand quick-action panel.
 
 ## Main navigation
 Overview / Processes / Services / Network / Storage / Logs / Settings.
