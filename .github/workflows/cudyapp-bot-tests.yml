@@ -27,7 +27,11 @@ jobs:
       - name: Test trigger, webhook and moderation logic
         working-directory: bot
         run: npm test
+      - name: Knowledge base must match the public documentation
+        run: node bot/scripts/build-knowledge-base.js --check
       - name: Check webhook syntax
         run: |
           node --check bot/api/webhook.js
           node --check bot/lib/moderation.js
+          node --check bot/lib/public-faq.js
+          node --check bot/scripts/build-knowledge-base.js

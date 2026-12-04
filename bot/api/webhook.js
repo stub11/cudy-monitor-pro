@@ -7,7 +7,7 @@
 const crypto = require('node:crypto');
 const config = require('../config.json');
 const { checkMessage, selectReaction } = require('../lib/moderation.js');
-const { answerPublicQuestion } = require('../lib/public-faq.js');
+const { answerPublicQuestionDetailed } = require('../lib/public-faq.js');
 const issueIntake = require('../lib/problem-intake.js');
 const otaFollowup = require('../lib/update-followup.js');
 const issueReply = require('../lib/issue-reply-target.js');
@@ -887,27 +887,45 @@ async function processUpdate(update, token) {
   }
   // Public documentation support precedes humorous reactions. No remote model,
   // no private files, and no README fetching at request time.
-  if (update.message && hasRedis()) {
-    const faqAnswer = answerPublicQuestion(text);
-    if (faqAnswer) {
+  const faqConfig = config.public_faq || {};
+  if (update.message && hasRedis() && faqConfig.enabled !== false) {
+    const faqResult = answerPublicQuestionDetailed(text);
+    if (faqResult) {
       try {
         const faqKey = 'cudy:public-faq:' + message.chat.id + ':' +
           message.message_thread_id + ':' + message.from.id;
         // Prevent identical answers flooding the whole topic when several
         // people ask the same question within a short interval.
-        const faqDigest = crypto.createHash('sha256').update(faqAnswer).digest('hex').slice(0, 24);
+        const faqDigest = crypto.createHash('sha256').update(faqResult.text).digest('hex').slice(0, 24);
         const sameAnswerKey = 'cudy:public-faq:shared:' +
           message.chat.id + ':' + message.message_thread_id + ':' + faqDigest;
-        if (await once(faqKey, 90) && await once(sameAnswerKey, 30)) {
-          await api('sendMessage', {
-            chat_id: message.chat.id,
-            message_thread_id: message.message_thread_id,
-            reply_to_message_id: message.message_id,
-            text: faqAnswer,
-            disable_notification: true,
-            disable_web_page_preview: true
-          }, token);
+        // An honest "I do not know" is limited per topic instead of per answer:
+        // one unknown reply must never turn into a conversation loop.
+        const unknownKey = 'cudy:public-faq:unknown:' + message.chat.id + ':' +
+          message.message_thread_id;
+        const configured = Number(faqConfig.unknown_cooldown_seconds);
+        const unknownCooldown = Number.isFinite(configured) && configured >= 60
+          ? Math.min(configured, 3600) : 900;
+        const allowed = faqResult.kind === 'unknown'
+          ? await once(faqKey, 90) && await once(unknownKey, unknownCooldown)
+          : await once(faqKey, 90) && await once(sameAnswerKey, 30);
+        if (!allowed) return;
+        if (faqResult.kind === 'unknown') {
+          // Counter only: no message text, no user identifiers, one day bucket.
+          const bucket = new Date().toISOString().slice(0, 10);
+          try {
+            await redis(['INCR', 'cudy:public-faq:unknown-count:' + bucket]);
+            await redis(['EXPIRE', 'cudy:public-faq:unknown-count:' + bucket, 604800]);
+          } catch { /* metrics must never block an answer */ }
         }
+        await api('sendMessage', {
+          chat_id: message.chat.id,
+          message_thread_id: message.message_thread_id,
+          reply_to_message_id: message.message_id,
+          text: faqResult.text,
+          disable_notification: true,
+          disable_web_page_preview: true
+        }, token);
       } catch { /* FAQ errors must not interrupt discussion. */ }
       return;
     }

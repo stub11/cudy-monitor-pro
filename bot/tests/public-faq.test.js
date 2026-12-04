@@ -25,7 +25,10 @@ test('FAQ comes exclusively from fixed public documentation answers',()=>{
   }
   assert.equal(answerPublicQuestion('привет, как дела?'), null);
   assert.equal(answerPublicQuestion('почему не работает домашний интернет?'),null);
-  assert.equal(answerPublicQuestion('Напиши мне пароль от роутера'),null);
+  // A request for a credential is refused explicitly, never answered with it.
+  const secret=answerPublicQuestion('Напиши мне пароль от роутера');
+  assert.match(secret,/не помогаю/u);
+  assert.doesNotMatch(secret,/bot\d+:|ghp_[A-Za-z0-9]{10,}/u);
   assert.equal(answerPublicQuestion('ку'),null);
   assert.equal(answerPublicQuestion('Какие роутеры поддерживаются'),null);
   assert.equal(answerPublicQuestion('A'.repeat(1001)+'?'),null);

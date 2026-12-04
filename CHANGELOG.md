@@ -1,5 +1,12 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — deterministic support responder (bot only)
+- Answer support-topic questions from the reviewed public documentation only; no model and no network fetch.
+- Generate `bot/lib/knowledge-base.json` from README/docs/CHANGELOG/release notes and fail CI when it is stale.
+- Refuse credential, address, personal-data and "do it for me" requests without repeating user text.
+- Say "I do not know" instead of guessing, at most once per topic per 15 minutes; store counters only.
+- Add a single kill switch (`public_faq.enabled`) and document the behaviour in `docs/BOT-RESPONDER-RU.md`.
+
 ## 1.2.25 — Safe native OpenWrt update preflight
 - Check saved LAN panel binding before downloading or replacing a native OpenWrt APK.
 - Reject missing or invalid bind settings without disturbing the working installation.
