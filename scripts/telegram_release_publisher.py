@@ -88,6 +88,11 @@ def validated_release(meta: object, tag: str, expected_asset: str) -> bool:
 # Short human-reviewed Russian summaries. Never publish raw English CHANGELOG
 # lines as Telegram announcements. Add a new entry when preparing each release.
 RELEASE_NOTES_RU = {
+    "1.2.29": [
+        "Страница служб: фильтр по категориям и поиск теперь действительно скрывают лишние строки.",
+        "Разовые скрипты в шапке больше не называются «Остановлен».",
+        "Исправлено, что панель могла перестать предлагать обновления, если последним публиковался OpenWrt-релиз.",
+    ],
     "1.2.28": [
         "Панель показывает все службы платформы, а не только D2K и DoQ: состояние, PID, аптайм, автозапуск и логи.",
         "Управление службами: запуск, остановка, перезапуск, автозапуск и массовые действия с подтверждением; монитор, SSH и DNS-резолвер защищены от выключения.",
