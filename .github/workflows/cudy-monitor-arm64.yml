@@ -293,25 +293,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 ${{ github.workspace }}/scripts/release-issue-gate.py
-      - name: Publish verified GitHub Release for panel OTA
-        if: github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          test -n "$VERSION"
-          TAG="cudy-monitor-v$VERSION"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG exists; not replacing previously published version"
-            exit 0
-          fi
-          BIN=target/aarch64-unknown-linux-musl/release/cudy-monitor-pro
-          cp "$BIN" /tmp/cudy-monitor-pro-aarch64
-          HASH="$(sha256sum "$BIN" | cut -d ' ' -f 1)"
-          printf '%s\n%s\n' "$VERSION" "$HASH" > /tmp/latest.txt
-          gh release create "$TAG" /tmp/cudy-monitor-pro-aarch64 /tmp/latest.txt /tmp/cudy-package/*.ipk \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Cudy Monitor Pro $VERSION" \
-            --notes "Что нового: раздельные температуры CPU и Wi-Fi, обнаружение thermal/hwmon и Keenetic RCI, история температур. Датчики проверены на Cudy KN-3811; полный OTA на устройстве ожидает проверки. MIPSEL OTA не включён." \
-            --latest
+      # Publishing moved to .github/workflows/release-publish.yml: one gated
+      # publisher decides the channel, never overwrites a tag or release and
+      # records SHA-256 for every file. This workflow only builds and uploads.

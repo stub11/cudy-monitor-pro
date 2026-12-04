@@ -1,0 +1,114 @@
+name: Release publish
+
+# Single controlled publisher for Cudy Monitor Pro releases.
+# Everything that decides whether a release may exist is in
+# scripts/release-publish.py (covered by tests/test-release-publish.py):
+# only main, only a green exact-head commit, only reviewed release notes,
+# never an overwritten tag or release, and every asset gets a SHA-256 entry.
+#
+# The Telegram announcement stays with the existing announcement workflows;
+# this workflow only creates tags, releases and files.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel (testing = prerelease)'
+        type: choice
+        options:
+          - testing
+          - stable
+        default: testing
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+  checks: read
+
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout the exact release commit
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Plan the release and verify every gate
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-publish.py plan \
+            --channel "${{ inputs.channel }}" \
+            --plan-file release-plan.json
+
+      - name: Mandatory open GitHub Issues review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 scripts/release-issue-gate.py
+
+      - name: Download build artifacts of the same commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${{ steps.plan.outputs.arm64_run }}" \
+            -n "${{ steps.plan.outputs.ipk_artifact }}" -D dist/cudy-monitor-entware-ipk \
+            --repo "$GITHUB_REPOSITORY"
+          gh run download "${{ steps.plan.outputs.arm64_run }}" \
+            -n "${{ steps.plan.outputs.binary_artifact }}" -D dist/cudy-monitor-pro-aarch64-musl \
+            --repo "$GITHUB_REPOSITORY"
+          gh run download "${{ steps.plan.outputs.openwrt_run }}" \
+            -n "${{ steps.plan.outputs.openwrt_artifact }}" -D dist/cudy-monitor-openwrt-apk \
+            --repo "$GITHUB_REPOSITORY"
+          if [ -n "${{ steps.plan.outputs.mipsel_run }}" ]; then
+            gh run download "${{ steps.plan.outputs.mipsel_run }}" \
+              -n "${{ steps.plan.outputs.mipsel_artifact }}" -D dist/mipsel-qa \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+          find dist -maxdepth 3 -type f -printf '%p %s bytes\n' | sort
+
+      - name: Validate assets and publish the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-publish.py publish \
+            --channel "${{ inputs.channel }}" \
+            --plan-file release-plan.json \
+            --assets-dir dist
+
+      - name: Record what was published
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          {
+            echo "### Release publish (channel: ${{ inputs.channel }})"
+            echo ""
+            echo "- version: ${{ steps.plan.outputs.version }}"
+            echo "- prerelease: ${{ steps.plan.outputs.prerelease }}"
+            echo "- tags: ${{ steps.plan.outputs.tags }}"
+            echo "- commit: ${{ github.sha }}"
+            echo ""
+            echo "Announcement in the support topic is done by the existing announcement workflows."
+          } >> "$GITHUB_STEP_SUMMARY"

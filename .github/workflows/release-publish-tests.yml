@@ -1,0 +1,56 @@
+name: Release publish tests
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/release-publish.py'
+      - 'tests/test-release-publish.py'
+      - '.github/workflows/release-publish.yml'
+      - '.github/workflows/release-publish-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/release-publish.py'
+      - 'tests/test-release-publish.py'
+      - '.github/workflows/release-publish.yml'
+      - '.github/workflows/release-publish-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check syntax
+        run: |
+          python3 -m py_compile scripts/release-publish.py tests/test-release-publish.py
+          python3 - <<'PY'
+          import pathlib, yaml
+          for name in ('.github/workflows/release-publish.yml',
+                       '.github/workflows/cudy-monitor-arm64.yml',
+                       '.github/workflows/openwrt-25.12-apk.yml'):
+              data = yaml.safe_load(pathlib.Path(name).read_text(encoding='utf-8'))
+              assert isinstance(data, dict) and data.get('jobs'), name
+          print('workflow YAML parses')
+          PY
+      - name: Offline publisher gate tests
+        run: python3 tests/test-release-publish.py
+      - name: Publishing stays gated on main and on green exact-head CI
+        run: |
+          python3 - <<'PY'
+          import pathlib, yaml
+          data = yaml.safe_load(pathlib.Path('.github/workflows/release-publish.yml').read_text(encoding='utf-8'))
+          job = data['jobs']['publish']
+          assert job['if'] == "github.ref == 'refs/heads/main'", 'publisher must run only from main'
+          assert data['permissions']['contents'] == 'write'
+          steps = {step.get('name'): step for step in job['steps']}
+          plan = steps['Plan the release and verify every gate']
+          assert 'release-publish.py plan' in plan['run']
+          checkout = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout'))
+          assert checkout['with']['persist-credentials'] is False, 'no persisted git credentials'
+          print('publisher workflow guardrails verified')
+          PY
