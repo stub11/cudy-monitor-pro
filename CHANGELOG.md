@@ -1,11 +1,13 @@
 # Cudy Monitor Pro — Release notes
 
-## Unreleased — service control on by default, working logs
+## 1.2.30 — Службы по умолчанию и пакеты
+
+### Управление службами по умолчанию и логи
 - Service control is enabled by default; an explicit `CUDY_MONITOR_SERVICE_ACTIONS=0` or a `0` in `/opt/etc/cudy-monitor/service-actions` turns it off. Same-origin confirmation is still required for every action.
 - Service logs now fall back to the platform journal when a service has no log file: Entware services write through `logger`, so the panel filters the system log by unit id or process name. `/opt/<id>/log/` is also searched.
 - The log panel distinguishes "no entries for this service in the system journal" from "no log source at all".
 
-## Unreleased — package inventory
+### Инвентарь пакетов
 - Add `GET /api/packages`: installed Entware packages with their candidate version, plus third-party services and what each says about itself.
 - D2K is reported from its own signed release state (`/opt/d2k/state/update.json`): current release, latest release, autoupdate flag and last check result.
 - DoQ ships plain binaries without a version string, so the panel reports `null` instead of inventing a version and marks it as not updatable from here.
