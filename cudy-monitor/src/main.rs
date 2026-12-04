@@ -846,6 +846,106 @@ fn run_service_script(script:&str,verb:&str,limit:Duration)->Result<(),String>{
         }
     }
 }
+// ---- Packages and third-party services ---------------------------------
+// Read-only inventory. The panel never installs anything from this code path:
+// it reports what the platform package manager knows and what a third-party
+// service says about itself, so an update is a conscious decision.
+fn run_capture(program:&str,args:&[&str],limit:Duration)->Option<String>{
+    let mut child=Command::new(program).args(args)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut stdout=child.stdout.take();
+    let reader=thread::spawn(move||{
+        let mut buffer=String::new();
+        if let Some(stream)=stdout.as_mut(){
+            use std::io::Read;
+            let _=stream.read_to_string(&mut buffer);
+        }
+        buffer
+    });
+    let deadline=Instant::now()+limit;
+    loop {
+        match child.try_wait(){
+            Ok(Some(_))=>break,
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(80)),
+            _=>{let _=child.kill();let _=child.wait();break}
+        }
+    }
+    let text=reader.join().unwrap_or_default();
+    if text.trim().is_empty(){None}else{Some(text)}
+}
+fn valid_package_name(name:&str)->bool{
+    !name.is_empty()&&name.len()<=64&&
+        name.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'+'|'-'))
+}
+// `name - version` for installed packages and `name - installed - candidate`
+// for upgradable ones.
+fn parse_package_line(line:&str)->Option<(String,String,String)>{
+    let parts:Vec<&str>=line.split(" - ").map(|part|part.trim()).collect();
+    if !matches!(parts.len(),2|3){return None}
+    if !valid_package_name(parts[0]){return None}
+    let installed=parts[1];
+    if installed.is_empty()||installed.len()>64{return None}
+    let candidate=if parts.len()==3{parts[2].to_string()}else{String::new()};
+    Some((parts[0].to_string(),installed.to_string(),candidate))
+}
+fn package_inventory()->(Vec<(String,String)>,Vec<(String,String)>){
+    let installed=run_capture("opkg",&["list-installed"],Duration::from_secs(8))
+        .map(|text|text.lines().filter_map(parse_package_line)
+            .map(|(name,version,_)|(name,version)).take(300).collect())
+        .unwrap_or_default();
+    let upgradable=run_capture("opkg",&["list-upgradable"],Duration::from_secs(8))
+        .map(|text|text.lines().filter_map(parse_package_line)
+            .map(|(name,_,candidate)|(name,candidate)).filter(|(_,c)|!c.is_empty()).take(300).collect())
+        .unwrap_or_default();
+    (installed,upgradable)
+}
+// D2K publishes a signed release state file next to its own updater.
+fn d2k_app_json(state:&str)->Option<String>{
+    let value:serde_json::Value=serde_json::from_str(state).ok()?;
+    let text=|key:&str|value.get(key).and_then(|v|v.as_str()).unwrap_or("").to_string();
+    let latest=value.get("latest").and_then(|v|v.get("release_id"))
+        .and_then(|v|v.as_str()).unwrap_or("").to_string();
+    let current=text("current");
+    if current.is_empty()&&latest.is_empty(){return None}
+    let auto=value.get("auto").and_then(|v|v.as_bool()).unwrap_or(false);
+    let check_ok=value.get("check_ok").and_then(|v|v.as_bool()).unwrap_or(false);
+    let checked=value.get("checked_utc").and_then(|v|v.as_u64()).unwrap_or(0);
+    let up_to_date=!current.is_empty()&&current==latest;
+    Some(format!("{{\"id\":\"d2k\",\"name\":\"D2K\",\"kind\":\"github\",\"current\":{},\"latest\":{},\"up_to_date\":{},\"auto_update\":{},\"check_ok\":{},\"checked_utc\":{},\"update_supported\":true}}",
+        quoted(&current),quoted(&latest),up_to_date,auto,check_ok,checked))
+}
+fn packages_json()->String{
+    let manager=service_manager();
+    let (installed,upgradable)=if manager=="entware"{package_inventory()}else{(Vec::new(),Vec::new())};
+    let mut apps:Vec<String>=Vec::new();
+    if let Some(app)=d2k_app_json(&read("/opt/d2k/state/update.json")){apps.push(app)}
+    // DoQ ships plain binaries without a version string, so the panel says so
+    // instead of inventing a version.
+    for (id,name,path) in [("doqd","DoQ","/opt/sbin/doqd"),("doq-web","DoQ Panel","/opt/sbin/doq-web")]{
+        if std::path::Path::new(path).is_file(){
+            apps.push(format!("{{\"id\":{},\"name\":{},\"kind\":\"binary\",\"current\":null,\"latest\":null,\"up_to_date\":null,\"auto_update\":false,\"check_ok\":null,\"checked_utc\":0,\"update_supported\":false}}",
+                quoted(id),quoted(name)));
+        }
+    }
+    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"actions_enabled\":{},\"packages\":[",
+        quoted(manager),package_actions_enabled());
+    for (i,(name,version)) in installed.iter().enumerate(){
+        if i>0{o.push(',')}
+        let candidate=upgradable.iter().find(|(pkg,_)|pkg==name).map(|(_,v)|v.clone()).unwrap_or_default();
+        o.push_str(&format!("{{\"name\":{},\"version\":{},\"candidate\":{}}}",
+            quoted(name),quoted(version),quoted(&candidate)));
+    }
+    o.push_str("],\"apps\":[");
+    o.push_str(&apps.join(","));
+    o.push_str("]}");
+    o
+}
+fn package_actions_enabled()->bool{
+    if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
+    std::env::var("CUDY_MONITOR_PACKAGE_ACTIONS").ok().as_deref()==Some("1")
+        || read("/opt/etc/cudy-monitor/package-actions").trim()=="1"
+}
 fn service_actions_enabled()->bool{
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
     if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1") {return false}
@@ -1053,6 +1153,10 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
     }
     if line.starts_with("GET /api/history HTTP/"){
         let body=history_json(&s);
+        respond(&mut c,"200 OK","application/json",body.as_bytes());return;
+    }
+    if line.starts_with("GET /api/packages HTTP/"){
+        let body=packages_json();
         respond(&mut c,"200 OK","application/json",body.as_bytes());return;
     }
     if line.starts_with("GET /api/services HTTP/"){
@@ -1466,6 +1570,34 @@ mod tests {
         assert!(!valid_millidegrees(i64::MAX));
     }
 
+    #[test] fn package_inventory_parses_opkg_lines(){
+        assert_eq!(parse_package_line("busybox - 1.37.0-6"),
+            Some(("busybox".into(),"1.37.0-6".into(),String::new())));
+        assert_eq!(parse_package_line("busybox - 1.37.0-6 - 1.38.0-5"),
+            Some(("busybox".into(),"1.37.0-6".into(),"1.38.0-5".into())));
+        assert_eq!(parse_package_line("malformed"),None);
+        assert_eq!(parse_package_line(" - 1.0"),None);
+        assert_eq!(parse_package_line("bad name - 1.0"),None);
+        assert_eq!(parse_package_line("libc - "),None);
+        assert!(valid_package_name("libc"));
+        assert!(valid_package_name("kmod-ndms"));
+        assert!(!valid_package_name("a b"));
+        assert!(!valid_package_name(""));
+    }
+    #[test] fn d2k_state_is_read_from_its_own_file(){
+        let state=r#"{"busy":"","current":"d2k-1","arch":"arm64","auto":true,"checked_utc":1700,"check_ok":true,"latest":{"release_id":"d2k-2","version":"v2"}}"#;
+        let json=d2k_app_json(state).expect("state must parse");
+        assert!(json.contains("\"current\":\"d2k-1\""),"{json}");
+        assert!(json.contains("\"latest\":\"d2k-2\""),"{json}");
+        assert!(json.contains("\"up_to_date\":false"),"{json}");
+        assert!(json.contains("\"auto_update\":true"),"{json}");
+        assert!(json.contains("\"update_supported\":true"),"{json}");
+        let same=r#"{"current":"d2k-2","latest":{"release_id":"d2k-2"}}"#;
+        assert!(d2k_app_json(same).unwrap().contains("\"up_to_date\":true"));
+        assert_eq!(d2k_app_json(""),None);
+        assert_eq!(d2k_app_json("not json"),None);
+        assert_eq!(d2k_app_json("{}"),None);
+    }
     #[test] fn bulk_actions_skip_protected_and_oneshot(){
         let make=|id:&str,running:bool,daemon:bool,protected:bool|ServiceInfo{
             id:id.into(),name:id.into(),desc:String::new(),category:"extra",manager:"entware",
