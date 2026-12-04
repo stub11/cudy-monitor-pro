@@ -117,9 +117,11 @@ jobs:
           package_version = re.search(r'(?m)^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+)$', pkg)
           cargo_version = re.search(r'(?m)^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', cargo)
           assert package_version and cargo_version and cargo_version.group(1) == package_version.group(1)
-          # Published v1.2.25 artifact SHA256 from the official GitHub Release.
-          # Published version must be identical across package and installer.
-          assert package_version.group(1) == version.group(1) == '1.2.25'
+          # The standalone installer stays pinned to the last published,
+          # digest-verified APK (1.2.25) until a newer release publishes its
+          # real SHA256. The package itself follows Cargo.toml, so these two
+          # versions legitimately differ while the next release is prepared.
+          assert version.group(1) == '1.2.25'
           assert digest.group(1) == '64f1b1a2a9fbe799ab6e5b01525b371a7359911baaeec379fbea3af817813f57'
           assert f"EXPECTED_SHA256={digest.group(1)}" in workflow
           assert f"VERSION={version.group(1)}" in workflow

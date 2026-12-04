@@ -118,20 +118,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 ${{ github.workspace }}/scripts/release-issue-gate.py
-      - name: Publish experimental native OpenWrt APK release
-        if: github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' cudy-monitor/Cargo.toml)"
-          TAG="cudy-monitor-openwrt-v$VERSION"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; refusing to overwrite immutable build"
-            exit 0
-          fi
-          gh release create "$TAG" openwrt-apk-artifacts/* \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Cudy Monitor Pro $VERSION — OpenWrt 25.12 APK v3" \
-            --notes "Что нового: при обновлении OpenWrt дополнительно проверяется версия бинарника и выполняется перезапуск службы через procd. Улучшено определение причины неудачного запуска; безопасный откат сохранён. Экспериментальный ARM64 APK; тестирование на реальных роутерах продолжается."
+      # Publishing moved to .github/workflows/release-publish.yml: one gated
+      # publisher decides the channel, never overwrites a tag or release and
+      # records SHA-256 for every file. This workflow only builds and uploads.

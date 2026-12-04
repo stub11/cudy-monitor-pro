@@ -1,5 +1,13 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — one controlled release publisher
+- Add `.github/workflows/release-publish.yml`: manual channel choice (`testing` by default, or `stable`).
+- Refuse to publish outside `main`, off a stale commit, without green exact-head CI, without reviewed release notes, or over an existing tag or release.
+- Take assets only from the successful builds of the same commit; validate names, size, ELF architecture and SHA-256.
+- Attach `release-digests.txt` (sha256sum format) to every release and keep `latest.txt` compatible with the installer.
+- Build workflows no longer create tags or releases themselves; they only build and upload artifacts.
+- Add 28 offline tests for the publisher gate (`tests/test-release-publish.py`).
+
 ## Unreleased — deterministic support responder (bot only)
 - Answer support-topic questions from the reviewed public documentation only; no model and no network fetch.
 - Generate `bot/lib/knowledge-base.json` from README/docs/CHANGELOG/release notes and fail CI when it is stale.
