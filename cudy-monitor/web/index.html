@@ -691,7 +691,14 @@ function renderServiceState(services,actionsEnabled,options){
  // Service state usually does not change every two-second poll. Keep the
  // existing nodes and focused buttons until an actual state change occurs.
  const opts=options||{};
+ const flagChanged=servicesActionsEnabled!==(actionsEnabled===true);
  servicesActionsEnabled=actionsEnabled===true;
+ // A late "service control is enabled" answer must refresh the already drawn
+ // table, otherwise a page opened before the first poll keeps showing only logs.
+ if(flagChanged&&opts.table===false&&servicesCache.length){
+  serviceRowsSignature='';
+  renderServiceTable(servicesCache.map(normalizeService));
+ }
  const normalized=(services||[]).map(normalizeService);
  const chipSignature=JSON.stringify([servicesActionsEnabled,normalized.map(x=>[x.id,x.state,x.enabled])]);
  if(serviceChipsSignature!==chipSignature){
@@ -722,6 +729,7 @@ async function loadServices(){
   const data=await response.json();
   servicesCache=Array.isArray(data.services)?data.services:[];
   servicesManager=String(data.manager||'');
+  if(typeof data.service_actions_enabled==='boolean')servicesActionsEnabled=data.service_actions_enabled;
   renderServiceState(servicesCache,servicesActionsEnabled);
  }catch(error){
   const count=el('servicescount');

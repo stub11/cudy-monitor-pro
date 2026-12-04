@@ -132,7 +132,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18239/api/status | python3 -c 'import sys,json;assert json.load(sys.stdin)["service_actions_enabled"] is True'
           # Discovery is read-only and must answer even when nothing is installed.
-          curl -fsS http://127.0.0.1:18239/api/services | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["schema_version"]==1 and isinstance(x["services"],list) and x["manager"] in ("entware","openwrt","none")'
+          curl -fsS http://127.0.0.1:18239/api/services | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["schema_version"]==1 and isinstance(x["services"],list) and x["manager"] in ("entware","openwrt","none") and x["service_actions_enabled"] is True'
           # CI hosts do not carry the router service scripts.
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H 'X-Monitor-Action: restart' "$endpoint")" = 404
           # Bulk actions require a same-origin bulk-<verb> header and a matching count.

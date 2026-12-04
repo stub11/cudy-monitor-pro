@@ -24,7 +24,7 @@
   {id:'cudy-monitor',name:'cudy-monitor-pro',desc:'Cudy Monitor Pro',category:'system',manager:'entware',running:true,state:'running',enabled:true,protected:true,daemon:true,pid:1262,processes:1,ram_mb:1,cpu_pct:0.2,uptime_sec:34986},
   {id:'d2k',name:'d2k',desc:'d2k',category:'d2k_doq',manager:'entware',running:true,state:'running',enabled:true,protected:false,daemon:true,pid:2103,processes:4,ram_mb:55.7,cpu_pct:0,uptime_sec:20576}
  ];
- const servicesPayload={schema_version:1,manager:'entware',services:discovered};
+ const servicesPayload={schema_version:1,manager:'entware',service_actions_enabled:true,services:discovered};
  if(window.location.search.includes('openwrt=1')){
    data.platform='OpenWrt';
    data.wan_iface='wan';

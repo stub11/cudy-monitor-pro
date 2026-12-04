@@ -726,7 +726,8 @@ fn discover_services()->Vec<ServiceInfo>{
 }
 fn services_json(pid_load:&HashMap<u64,f64>,boot_uptime:f64)->String{
     let services=discover_services();
-    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"services\":[",quoted(service_manager()));
+    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"service_actions_enabled\":{},\"services\":[",
+        quoted(service_manager()),service_actions_enabled());
     for (i,s) in services.iter().enumerate(){
         if i>0{o.push(',')}
         let (rss,cpu,age)=service_metrics(&s.pids,pid_load,boot_uptime);

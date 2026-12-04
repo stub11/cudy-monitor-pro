@@ -5,6 +5,7 @@
 - Protected units, one-shot scripts and services already in the target state are skipped and reported, never silently ignored.
 - The count in `confirm` must match the number of affected services, so a blind request cannot stop the router; the batch is capped at 20 services with a 10 s limit each.
 - The services page gains three bulk buttons with a confirmation dialog that lists what will change and what will be skipped.
+- `GET /api/services` now reports `service_actions_enabled`, so the page draws the correct controls on its first render instead of waiting for a status poll.
 
 ## Unreleased — services page
 - The services page is now a real service manager: a table built from `GET /api/services` with state, PID, uptime, autostart and per-row actions.
