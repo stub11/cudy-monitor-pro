@@ -791,6 +791,30 @@ fn service_set_autostart(service:&ServiceInfo,enable:bool)->Result<(),String>{
     if enable{mode|=0o111}else{mode&=!0o111}
     fs::set_permissions(&service.script,fs::Permissions::from_mode(mode)).map_err(|e|e.to_string())
 }
+// Log files can be megabytes long and may contain bytes that are not valid
+// UTF-8, so only the tail is read and invalid sequences are replaced instead
+// of silently producing an empty answer.
+fn read_tail(path:&str,max_bytes:usize)->String{
+    use std::io::{Seek,SeekFrom};
+    let Ok(mut file)=fs::File::open(path) else{return String::new()};
+    let len=file.metadata().map(|meta|meta.len()).unwrap_or(0);
+    let start=len.saturating_sub(max_bytes as u64);
+    if file.seek(SeekFrom::Start(start)).is_err(){return String::new()}
+    let mut buffer=Vec::new();
+    {
+        use std::io::Read;
+        let _=file.take(max_bytes as u64).read_to_end(&mut buffer);
+    }
+    let text=String::from_utf8_lossy(&buffer).to_string();
+    if start==0{return text}
+    match text.split_once('\n'){
+        Some((_,rest))=>rest.to_string(),
+        None=>String::new(),
+    }
+}
+fn log_file_lines(path:&str,limit:usize)->Vec<String>{
+    tail_lines(&read_tail(path,262_144),limit).iter().map(|line|sanitize_diag(line)).collect()
+}
 fn service_logs_json(service:&ServiceInfo,limit:usize)->String{
     let mut source=String::new();
     let mut lines:Vec<String>=Vec::new();
@@ -799,16 +823,15 @@ fn service_logs_json(service:&ServiceInfo,limit:usize)->String{
                  format!("/opt/var/log/{}.log",service.name),
                  format!("/var/log/{}.log",service.id)]{
         if std::path::Path::new(&path).is_file(){
-            source=path;
-            lines=tail_lines(&read(&source),limit).iter().map(|line|sanitize_diag(line)).collect();
-            break;
+            let found=log_file_lines(&path,limit);
+            if !found.is_empty(){source=path;lines=found;break}
         }
     }
     // 2. Some services keep a log directory of their own (for example /opt/d2k/log).
     if source.is_empty(){
         if let Some(path)=newest_log_file(&format!("/opt/{}/log",service.id)){
-            source=path;
-            lines=tail_lines(&read(&source),limit).iter().map(|line|sanitize_diag(line)).collect();
+            let found=log_file_lines(&path,limit);
+            if !found.is_empty(){source=path;lines=found}
         }
     }
     // 3. Native OpenWrt keeps everything in logread.
@@ -822,7 +845,7 @@ fn service_logs_json(service:&ServiceInfo,limit:usize)->String{
         }
     }
     // 4. Entware services log through syslog: filter the system journal by name.
-    if source.is_empty(){
+    if source.is_empty() && lines.is_empty(){
         let (_,events,available)=log_entries("system",false);
         if available {
             let needles=vec![service.id.to_lowercase(),service.name.to_lowercase()];
@@ -861,10 +884,16 @@ fn newest_log_file(dir:&str)->Option<String>{
     best.map(|(_,name)|name)
 }
 // Syslog lines rarely carry the unit name, so match the unit id or the process
-// name the init script declares.
+// name the init script declares. Hyphenated ids also match their spaced form
+// ("doq-web" appears in the journal as "doq web service").
 fn log_matches(line:&str,needles:&[String])->bool{
     let low=line.to_lowercase();
-    needles.iter().any(|needle|needle.len()>2&&low.contains(needle))
+    needles.iter().any(|needle|{
+        if needle.len()<=2{return false}
+        if low.contains(needle){return true}
+        let spaced=needle.replace('-',' ');
+        spaced!=*needle&&low.contains(&spaced)
+    })
 }
 // Bulk actions never touch protected units or one-shot scripts, and the caller
 // must prove it knows how many services will be affected: the count is checked
@@ -1626,6 +1655,30 @@ mod tests {
         assert!(!valid_millidegrees(i64::MAX));
     }
 
+    #[test] fn log_tail_handles_big_and_invalid_files(){
+        let dir=std::env::temp_dir().join(format!("cudy-tail-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("big.log");
+        let mut data=String::new();
+        for i in 0..2000{data.push_str(&format!("line {i}\n"))}
+        fs::write(&path,data.as_bytes()).unwrap();
+        let text=read_tail(path.to_str().unwrap(),4096);
+        assert!(text.len()<=4096, "{}",text.len());
+        assert!(text.contains("line 1999"),"{text}");
+        assert!(!text.contains("line 0\n"),"the head must be dropped");
+        // Invalid UTF-8 must not turn the whole answer into an empty string.
+        let mixed=dir.join("mixed.log");
+        fs::write(&mixed,[b"ok line\n".as_slice(),&[0xff,0xfe],b" after\n"].concat()).unwrap();
+        let text=read_tail(mixed.to_str().unwrap(),4096);
+        assert!(text.contains("ok line"),"{text}");
+        assert!(text.contains("after"),"{text}");
+        assert_eq!(read_tail(dir.join("missing.log").to_str().unwrap(),100),"");
+        let lines=log_file_lines(path.to_str().unwrap(),2);
+        assert_eq!(lines.len(),2);
+        assert!(lines[1].contains("line 1999"),"{:?}",lines);
+        let _=fs::remove_dir_all(&dir);
+    }
     #[test] fn service_logs_fall_back_to_the_system_journal(){
         assert_eq!(tail_lines("a\n\nb\nc",2),vec!["b","c"]);
         assert_eq!(tail_lines("a\nb",5),vec!["a","b"]);
@@ -1636,6 +1689,9 @@ mod tests {
         assert!(!log_matches("lighttpd: access log", &needles));
         let short=vec!["ab".to_string()];
         assert!(!log_matches("ab ab", &short),"two-letter needles are ignored");
+        let hyphen=vec!["doq-web".to_string()];
+        assert!(log_matches("root: Started keenetic-doq web service from .", &hyphen),
+            "a hyphenated unit id also matches its spaced form");
         let dir=std::env::temp_dir().join(format!("cudy-logdir-{}",std::process::id()));
         let _=fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
