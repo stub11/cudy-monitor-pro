@@ -1,5 +1,12 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — service control for every discovered service
+- `POST /api/service/<id>/{start,stop,restart}` now works for any discovered service, not only D2K and DoQ; the old `d2k`/`doq` ids keep working.
+- Add `POST /api/service/<id>/{enable,disable}`: procd `enable/disable` on native OpenWrt, the executable bit on Entware. Vendor script contents are never edited.
+- Add `GET /api/service/<id>/logs?lines=N`: `/opt/var/log/<service>.log` on Entware, `logread -e <service>` on OpenWrt, with the existing redaction; empty and unavailable states are distinct.
+- Safety unchanged: one action at a time, same-origin plus `X-Monitor-Action`, 15 s timeout with kill, DoQ keeps its 90 s auto-restore watchdog (script path passed as a positional argument, never interpolated into shell source).
+- The monitor itself and SSH can never be stopped, restarted or disabled from the panel; DoQ cannot have autostart disabled. Bulk actions will skip all protected services.
+
 ## Unreleased — service discovery from the platform itself
 - Add `GET /api/services`: the list is read from the platform's own init scripts (`/opt/etc/init.d` for Entware, `/etc/init.d` plus `/etc/rc.d` for native OpenWrt) instead of the hardcoded three names.
 - Report per service: id, name, description, category, manager, running, state (`running`/`stopped`/`failed`/`oneshot`), autostart, protected flag, PID, process count, RAM, CPU and uptime.
