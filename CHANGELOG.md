@@ -1,5 +1,12 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — services page
+- The services page is now a real service manager: a table built from `GET /api/services` with state, PID, uptime, autostart and per-row actions.
+- Category chips with counters, a name filter, a refresh button and a per-service log panel.
+- Actions cover start, stop, restart and autostart for every discovered service; protected services show a badge and keep only the log button.
+- Status polls update the header chips only, so the table the user is looking at is never rebuilt every two seconds.
+- The process table gained a caption and column scopes for assistive technology.
+
 ## Unreleased — service control for every discovered service
 - `POST /api/service/<id>/{start,stop,restart}` now works for any discovered service, not only D2K and DoQ; the old `d2k`/`doq` ids keep working.
 - Add `POST /api/service/<id>/{enable,disable}`: procd `enable/disable` on native OpenWrt, the executable bit on Entware. Vendor script contents are never edited.
