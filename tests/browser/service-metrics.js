@@ -49,6 +49,34 @@ async function check(engine,label){
   assert.equal(result.stoppedCells[2],'—',label+' stopped service has no PID');
   assert.ok(result.stoppedProtected,label+' protected service is marked');
   assert.ok(result.overflow<=2,label+' no mobile document horizontal overflow');
+  // Category chips and the search box must filter the rendered table.
+  const filtered=await page.evaluate(()=>{
+    servicesCache=[
+      {id:'alpha',name:'alpha',desc:'',category:'network',state:'running',running:true,
+       enabled:true,protected:false,daemon:true,pid:11,processes:1,uptime_sec:60},
+      {id:'beta',name:'beta',desc:'',category:'extra',state:'running',running:true,
+       enabled:true,protected:false,daemon:true,pid:12,processes:1,uptime_sec:60}
+    ];
+    renderServiceState(servicesCache,false);
+    const rows=()=>document.querySelectorAll('tr[data-service-row]').length;
+    const before=rows();
+    document.querySelector('#servicecategories button[data-category="network"]').click();
+    const network=rows();
+    document.querySelector('#servicecategories button[data-category="all"]').click();
+    const all=rows();
+    const input=document.querySelector('#servicefilter');
+    input.value='beta';
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    const searched=rows();
+    input.value='';
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    return {before,network,all,searched,restored:rows()};
+  });
+  assert.equal(filtered.before,2,label+' both services rendered');
+  assert.equal(filtered.network,1,label+' category chip filters the table');
+  assert.equal(filtered.all,2,label+' "all" restores every row');
+  assert.equal(filtered.searched,1,label+' search filters the table');
+  assert.equal(filtered.restored,2,label+' clearing the search restores every row');
   console.log('PASS '+label+' service table');
  }finally{await browser.close();}
 }
