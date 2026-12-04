@@ -1236,7 +1236,7 @@ mod tests {
         write("rc.func","#!/bin/sh\n",0o755);
         let services=discover_services_in(dir.to_str().unwrap(),"entware");
         let ids:Vec<_>=services.iter().map(|s|s.id.as_str()).collect();
-        assert_eq!(ids,vec!["kmod_config","doqd","lighttpd","disabled"]);
+        assert_eq!(ids,vec!["kmod_config","doqd","disabled","lighttpd"]);
         let doqd=services.iter().find(|s|s.id=="doqd").unwrap();
         assert_eq!(doqd.name,"doqd");
         assert_eq!(doqd.desc,"DNS-over-QUIC forwarder");
