@@ -601,12 +601,22 @@ fn service_field(text:&str,key:&str)->Option<String>{
     }
     None
 }
+// Multi-process suites that do not declare PROCS in their init script.
+// d2k runs four daemons (d2kd, d2kc, d2ktg, d2kpanel); shell helpers are
+// short-lived and are deliberately not counted.
+fn service_process_aliases(slug:&str)->&'static [&'static str]{
+    match slug{"d2k"=>&["d2kd","d2kc","d2ktg","d2kpanel"],"dropbear"=>&["dropbear"],_=>&[]}
+}
 fn process_candidates(procs:Option<String>,slug:&str)->Vec<String>{
     let mut out=Vec::new();
     if let Some(list)=procs{
         for item in list.split_whitespace(){
             if !item.is_empty(){out.push(item.to_string())}
         }
+    }
+    for alias in service_process_aliases(slug){
+        let alias=alias.to_string();
+        if !out.contains(&alias){out.push(alias)}
     }
     for extra in [slug.to_string(),format!("{slug}d")]{
         if !out.contains(&extra){out.push(extra)}
@@ -1264,6 +1274,9 @@ mod tests {
         assert_eq!(service_slug("K10foo"),"foo");
         assert_eq!(service_slug("S99"),"s99");
         assert_eq!(process_candidates(Some("a b".into()),"x"),vec!["a","b","x","xd"]);
+        assert_eq!(process_candidates(None,"d2k"),vec!["d2kd","d2kc","d2ktg","d2kpanel","d2k"]);
+        assert_eq!(process_candidates(Some("d2kd".into()),"d2k"),
+            vec!["d2kd","d2kc","d2ktg","d2kpanel","d2k"]);
         assert_eq!(service_category("dropbear",""),"network");
         assert_eq!(service_category("cudy-monitor","Cudy Monitor Pro"),"system");
         assert_eq!(service_category("d2k",""),"d2k_doq");
