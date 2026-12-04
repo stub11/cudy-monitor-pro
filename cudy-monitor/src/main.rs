@@ -793,29 +793,78 @@ fn service_set_autostart(service:&ServiceInfo,enable:bool)->Result<(),String>{
 }
 fn service_logs_json(service:&ServiceInfo,limit:usize)->String{
     let mut source=String::new();
-    let mut content=String::new();
+    let mut lines:Vec<String>=Vec::new();
+    // 1. A service may write its own file next to the platform log directory.
     for path in [format!("/opt/var/log/{}.log",service.id),
                  format!("/opt/var/log/{}.log",service.name),
                  format!("/var/log/{}.log",service.id)]{
-        if std::path::Path::new(&path).is_file(){source=path;content=read(&source);break}
+        if std::path::Path::new(&path).is_file(){
+            source=path;
+            lines=tail_lines(&read(&source),limit).iter().map(|line|sanitize_diag(line)).collect();
+            break;
+        }
     }
+    // 2. Some services keep a log directory of their own (for example /opt/d2k/log).
+    if source.is_empty(){
+        if let Some(path)=newest_log_file(&format!("/opt/{}/log",service.id)){
+            source=path;
+            lines=tail_lines(&read(&source),limit).iter().map(|line|sanitize_diag(line)).collect();
+        }
+    }
+    // 3. Native OpenWrt keeps everything in logread.
     if source.is_empty() && service.manager=="openwrt"{
         if let Ok(out)=Command::new("logread").arg("-e").arg(&service.id).output(){
             let text=String::from_utf8_lossy(&out.stdout).to_string();
-            if !text.trim().is_empty(){source="logread".into();content=text}
+            if !text.trim().is_empty(){
+                source="logread".into();
+                lines=tail_lines(&text,limit).iter().map(|line|sanitize_diag(line)).collect();
+            }
         }
     }
-    let state=if source.is_empty(){"unavailable"}else if content.trim().is_empty(){"empty"}else{"ok"};
-    let mut tail:Vec<&str>=content.lines().filter(|line|!line.trim().is_empty()).collect();
-    if tail.len()>limit{tail=tail.split_off(tail.len()-limit)}
+    // 4. Entware services log through syslog: filter the system journal by name.
+    if source.is_empty(){
+        let (_,events,available)=log_entries("system",false);
+        if available {
+            let needles=vec![service.id.to_lowercase(),service.name.to_lowercase()];
+            let matched:Vec<String>=events.iter()
+                .filter(|(_,line)|log_matches(line,&needles))
+                .map(|(_,line)|line.clone()).collect();
+            source="system".into();
+            lines=tail_lines(&matched.join("\n"),limit).iter().map(|line|line.to_string()).collect();
+        }
+    }
+    let state=if source.is_empty(){"unavailable"}else if lines.is_empty(){"empty"}else{"ok"};
     let mut o=format!("{{\"service\":{},\"state\":{},\"source\":{},\"lines\":[",
         quoted(&service.id),quoted(state),quoted(&source));
-    for (i,line) in tail.iter().enumerate(){
+    for (i,line) in lines.iter().enumerate(){
         if i>0{o.push(',')}
-        o.push_str(&quoted(&sanitize_diag(line)));
+        o.push_str(&quoted(line));
     }
     o.push_str("]}");
     o
+}
+fn tail_lines(text:&str,limit:usize)->Vec<&str>{
+    let mut lines:Vec<&str>=text.lines().filter(|line|!line.trim().is_empty()).collect();
+    if lines.len()>limit{lines=lines.split_off(lines.len()-limit)}
+    lines
+}
+fn newest_log_file(dir:&str)->Option<String>{
+    let entries=fs::read_dir(dir).ok()?;
+    let mut best:Option<(std::time::SystemTime,String)>=None;
+    for entry in entries.flatten(){
+        let path=entry.path();
+        if !path.is_file(){continue}
+        let Some(modified)=entry.metadata().ok().and_then(|meta|meta.modified().ok()) else{continue};
+        let name=path.to_string_lossy().to_string();
+        if best.as_ref().map(|(time,_)|modified>*time).unwrap_or(true){best=Some((modified,name))}
+    }
+    best.map(|(_,name)|name)
+}
+// Syslog lines rarely carry the unit name, so match the unit id or the process
+// name the init script declares.
+fn log_matches(line:&str,needles:&[String])->bool{
+    let low=line.to_lowercase();
+    needles.iter().any(|needle|needle.len()>2&&low.contains(needle))
 }
 // Bulk actions never touch protected units or one-shot scripts, and the caller
 // must prove it knows how many services will be affected: the count is checked
@@ -948,9 +997,16 @@ fn package_actions_enabled()->bool{
 }
 fn service_actions_enabled()->bool{
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
-    if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1") {return false}
-    std::env::var("CUDY_MONITOR_SERVICE_ACTIONS").ok().as_deref()==Some("1")
-        || read("/opt/etc/cudy-monitor/service-actions").trim()=="1"
+    // Enabled by default: the panel is a management surface, and every action
+    // still requires a same-origin confirmation. An explicit "0" in the
+    // environment or in the opt-out file turns control off again.
+    if let Ok(value)=std::env::var("CUDY_MONITOR_SERVICE_ACTIONS"){
+        return value.trim()=="1";
+    }
+    let flag=read("/opt/etc/cudy-monitor/service-actions");
+    let flag=flag.trim();
+    if !flag.is_empty(){return flag=="1"}
+    true
 }
 fn data(s:&Arc<Mutex<State>>)->String{let (cpu,network,core_load,pid_load)={let state=s.lock().unwrap_or_else(|e|e.into_inner());(state.current_cpu,state.current_network.clone(),state.current_cores.clone(),state.pid_usage.clone())};let (mt,mu,mc,htop_used,available)=mem_detail();let htop_json=htop_used.map(|v|v.to_string()).unwrap_or_else(||"null".into());let available_json=available.map(|v|v.to_string()).unwrap_or_else(||"null".into());let (dt,du,dm)=disk();let (wan_iface,wan_route_status)=default_wan();let wan_json=wan_iface.as_deref().map(quoted).unwrap_or_else(||"null".into());let (connections,connections_max)=connections();let cpu_mhz=cpu_clock_mhz();let service_actions=service_actions_enabled();let up=read("/proc/uptime").split_whitespace().next().and_then(|x|x.parse::<f64>().ok()).unwrap_or(0.)as u64;let mut o=format!("{{\"model\":{},\"platform\":{},\"cpu\":{cpu:.1},\"mem_total\":{mt},\"mem_used\":{mu},\"mem_cached\":{mc},\"mem_htop_used\":{htop_json},\"mem_available\":{available_json},\"disk_total\":{dt},\"disk_used\":{du},\"disk_mount\":{},\"uptime\":{up},\"wan_iface\":{wan_json},\"wan_route_status\":{},\"temps\":[",quoted(&device_model()),quoted(platform()),quoted(&dm),quoted(wan_route_status));for (i,(n,c))in temps().iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"c\":{c:.1}}}",quoted(n)))}o.push_str("],\"network\":[");for(i,(n,rx,tx))in network.iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"rx\":{rx:.0},\"tx\":{tx:.0}}}",quoted(n)))}o.push_str("],\"cores\":[");for(i,(idx,percent))in core_load.iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"id\":{},\"usage\":{:.1}}}",idx,percent))}o.push_str("],\"processes\":[");for(i,(n,pid,rss))in procs().iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"pid\":{pid},\"mem\":{rss},\"cpu\":{:.1}}}",quoted(n),pid_load.get(pid).copied().unwrap_or(0.0)))}o.push_str("],\"services\":[");for(i,n)in["D2K","DoQ","KeenKit"].iter().enumerate(){if i>0{o.push(',')}let pids=service_pids(n);let found=!pids.is_empty();let installed=match *n {"KeenKit"=>std::path::Path::new("/opt/bin/keenkit").exists(),"D2K"=>std::path::Path::new("/opt/etc/init.d/S99d2k").exists(),"DoQ"=>std::path::Path::new("/opt/etc/init.d/S56doqd").exists(),_=>false};let (rss,cpu,age)=service_metrics(&pids,&pid_load,read("/proc/uptime").split_whitespace().next().and_then(|t|t.parse::<f64>().ok()).unwrap_or(0.0));let age_json=age.map(|v|v.to_string()).unwrap_or_else(||"null".into());let pid_json=pids.first().map(|v|v.to_string()).unwrap_or_else(||"null".into());o.push_str(&format!("{{\"name\":{},\"detected\":{found},\"installed\":{installed},\"pid\":{pid_json},\"processes\":{},\"ram_mb\":{rss:.1},\"cpu_pct\":{cpu:.1},\"uptime_sec\":{age_json}}}",quoted(n),pids.len()))}o.push_str(&format!("],\"connections\":{},\"connections_max\":{},\"cpu_mhz\":{},\"service_actions_enabled\":{},\"update_mode\":{},\"auth_enabled\":{},\"monitor_rss_mb\":{:.2},\"version\":{}}}",connections,connections_max,cpu_mhz,service_actions,quoted(if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){"native_apk"}else{"entware"}),!auth_token().is_empty(),own_rss_mb(),quoted(env!("CARGO_PKG_VERSION"))));o}
 fn respond(s:&mut TcpStream,status:&str,typ:&str,body:&[u8]){let header=format!("HTTP/1.1 {status}\r\nContent-Type: {typ}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",body.len());let _=s.write_all(header.as_bytes());let _=s.write_all(body);}
@@ -1570,6 +1626,27 @@ mod tests {
         assert!(!valid_millidegrees(i64::MAX));
     }
 
+    #[test] fn service_logs_fall_back_to_the_system_journal(){
+        assert_eq!(tail_lines("a\n\nb\nc",2),vec!["b","c"]);
+        assert_eq!(tail_lines("a\nb",5),vec!["a","b"]);
+        assert!(tail_lines("",5).is_empty());
+        let needles=vec!["doqd".to_string(),"dns-over-quic".to_string()];
+        assert!(log_matches("Jan 1 doqd[1180]: started", &needles));
+        assert!(log_matches("DNS-OVER-QUIC listener ready", &needles));
+        assert!(!log_matches("lighttpd: access log", &needles));
+        let short=vec!["ab".to_string()];
+        assert!(!log_matches("ab ab", &short),"two-letter needles are ignored");
+        let dir=std::env::temp_dir().join(format!("cudy-logdir-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(newest_log_file(dir.to_str().unwrap()),None);
+        fs::write(dir.join("a.log"),"first").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("b.log"),"second").unwrap();
+        let newest=newest_log_file(dir.to_str().unwrap()).unwrap();
+        assert!(newest.ends_with("b.log"),"{newest}");
+        let _=fs::remove_dir_all(&dir);
+    }
     #[test] fn package_inventory_parses_opkg_lines(){
         assert_eq!(parse_package_line("busybox - 1.37.0-6"),
             Some(("busybox".into(),"1.37.0-6".into(),String::new())));

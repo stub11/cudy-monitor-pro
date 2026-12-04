@@ -749,7 +749,7 @@ async function showServiceLogs(id){
   if(!response.ok)throw Error('HTTP '+response.status);
   const data=await response.json();
   if(data.state==='unavailable'){box.textContent='Логи этой службы недоступны: файла журнала нет, и платформа не даёт их прочитать.';return;}
-  if(data.state==='empty'){box.textContent='Журнал службы пуст.';return;}
+  if(data.state==='empty'){box.textContent=data.source==='system'?'В системном журнале записей этой службы нет.':'Журнал службы пуст.';return;}
   box.textContent=(data.source?'Источник: '+data.source+'\n\n':'')+(Array.isArray(data.lines)?data.lines.join('\n'):'');
  }catch(error){
   box.textContent='Не удалось получить логи: '+error.message;

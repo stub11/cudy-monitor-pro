@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build
-          CUDY_MONITOR_BIND=127.0.0.1:18237 target/debug/cudy-monitor-pro &
+          CUDY_MONITOR_BIND=127.0.0.1:18237 CUDY_MONITOR_SERVICE_ACTIONS=0 target/debug/cudy-monitor-pro &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           for _ in {1..30}; do
@@ -107,7 +107,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CUDY_MONITOR_BIND=127.0.0.1:18239 CUDY_MONITOR_SERVICE_ACTIONS=1 target/debug/cudy-monitor-pro &
+          CUDY_MONITOR_BIND=127.0.0.1:18239 target/debug/cudy-monitor-pro &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           for _ in {1..30}; do
@@ -144,7 +144,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CUDY_MONITOR_NATIVE_APK=1 CUDY_MONITOR_BIND=127.0.0.1:18244 target/debug/cudy-monitor-pro &
+          CUDY_MONITOR_NATIVE_APK=1 CUDY_MONITOR_SERVICE_ACTIONS=0 CUDY_MONITOR_BIND=127.0.0.1:18244 target/debug/cudy-monitor-pro &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           for _ in {1..30}; do
