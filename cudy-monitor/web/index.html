@@ -704,14 +704,17 @@ function renderServiceState(services,actionsEnabled,options){
  if(serviceChipsSignature!==chipSignature){
   serviceChipsSignature=chipSignature;
   const statusChips=el('servicebadges');
-  if(statusChips){statusChips.replaceChildren(...normalized.map(x=>{const b=document.createElement('span');b.className='service-chip '+(x.running?'is-running':x.enabled?'is-installed':'is-absent');b.textContent=(x.name||x.id)+' · '+(x.running?'Работает':x.enabled?'Остановлен':'Не определён');return b}));}
+  if(statusChips){statusChips.replaceChildren(...normalized.map(x=>{const b=document.createElement('span');b.className='service-chip '+(x.running?'is-running':x.enabled?'is-installed':'is-absent');b.textContent=(x.name||x.id)+' · '+(x.running?'Работает':x.state==='oneshot'?'Разовый':x.enabled?'Остановлен':'Не определён');return b}));}
   const brief=el('servicebrief');
   if(brief)brief.innerHTML=normalized.map(x=>'<div class="row"><b>'+escape(x.name||x.id)+'</b><span class="'+(x.running?'status':'bad')+'">'+(x.running?'● Работает':(x.enabled?'○ Остановлен':'○ Не определён'))+'</span></div>').join('');
  }
  // The services page is filled from /api/services, so a status poll updates
  // chips only and never replaces the richer table the user is looking at.
  if(opts.table!==false){
-  const tableSignature=JSON.stringify([servicesActionsEnabled,normalized.map(x=>[x.id,x.state,x.enabled,x.pid])]);
+  // The filter and the search are part of the table state: without them a
+  // category click kept the previous rows on screen.
+  const tableSignature=JSON.stringify([servicesActionsEnabled,serviceCategory,serviceQuery,
+   normalized.map(x=>[x.id,x.state,x.enabled,x.pid])]);
   if(serviceRowsSignature!==tableSignature){
    serviceRowsSignature=tableSignature;
    renderServiceTable(normalized);
