@@ -22,6 +22,9 @@ async function verify(engine,label){
   const toggle=page.locator('#menutoggle');
   if(await toggle.isVisible())await toggle.click();
   await page.locator('nav button[data-page="settings"]').click();
+  const navButton=page.locator('nav button[data-page="settings"]');
+  assert.equal(await navButton.getAttribute('aria-current'),'page',label+' active nav item is announced');
+  assert.equal(await page.evaluate(()=>document.activeElement&&document.activeElement.id),'viewtitle',label+' focus moves to page title');
   await page.locator('#pollseconds').selectOption('5');
   assert.equal(await interval.textContent(),'5 с',label+' badge updates immediately');
   const values=await page.evaluate(()=>{
