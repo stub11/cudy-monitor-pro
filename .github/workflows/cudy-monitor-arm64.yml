@@ -90,6 +90,7 @@ jobs:
           curl --fail --silent 'http://127.0.0.1:18237/api/logs?source=updates' | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["source"]=="updates" and x["redacted"] is True and isinstance(x["available"],bool)'
           test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18237/api/logs?source=unknown')" = 400
           curl --fail --silent http://127.0.0.1:18237/api/service/action-status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["action"] is None'
+          curl --fail --silent http://127.0.0.1:18237/api/packages | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["schema_version"]==1 and isinstance(x["packages"],list) and isinstance(x["apps"],list) and x["actions_enabled"] is False'
           curl --fail --silent http://127.0.0.1:18237/api/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert isinstance(x["cores"],list) and "connections" in x and "cpu_mhz" in x and all("cpu" in p for p in x["processes"]) and "mem_htop_used" in x and "mem_available" in x and (x["wan_iface"] is None or isinstance(x["wan_iface"],str)) and x["wan_route_status"] in ("missing","ambiguous","main_ipv4_route") and x["update_mode"]=="entware" and x["auth_enabled"] is False'
           for _ in $(seq 1 25); do curl --fail --silent http://127.0.0.1:18237/health >/dev/null; done
           # Updater must be unavailable unless its verified Entware helper is installed.

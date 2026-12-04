@@ -1,5 +1,11 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — package inventory
+- Add `GET /api/packages`: installed Entware packages with their candidate version, plus third-party services and what each says about itself.
+- D2K is reported from its own signed release state (`/opt/d2k/state/update.json`): current release, latest release, autoupdate flag and last check result.
+- DoQ ships plain binaries without a version string, so the panel reports `null` instead of inventing a version and marks it as not updatable from here.
+- Reading is bounded: `opkg` runs with a timeout, output is capped at 300 entries, and no install or upgrade happens from this endpoint.
+
 ## 1.2.29 — Исправления страницы служб
 - Категории и поиск на странице «Службы» теперь действительно фильтруют таблицу: сигнатура перерисовки учитывает активную категорию и строку поиска.
 - Разовые скрипты (например `kmod_config`) в чипах шапки помечаются «Разовый», а не «Остановлен».
