@@ -11,6 +11,8 @@ async function verify(engine,label){
   const interval=page.locator('#refreshstatus');
   await clock.waitFor();
   assert.match(await clock.textContent(),/^\d{2}:\d{2}:\d{2}$/,label+' should show a formatted local clock');
+  const date=page.locator('#localdate');
+  assert.match(await date.textContent(),/^\d{2}\.\d{2}\.\d{4}$/,label+' should show a local date');
   assert.equal(await interval.textContent(),'2 с',label+' default polling badge');
   const first=await clock.textContent();
   await page.waitForTimeout(1250);
