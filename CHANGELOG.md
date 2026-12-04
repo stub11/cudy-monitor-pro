@@ -1,5 +1,11 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — service discovery from the platform itself
+- Add `GET /api/services`: the list is read from the platform's own init scripts (`/opt/etc/init.d` for Entware, `/etc/init.d` plus `/etc/rc.d` for native OpenWrt) instead of the hardcoded three names.
+- Report per service: id, name, description, category, manager, running, state (`running`/`stopped`/`failed`/`oneshot`), autostart, protected flag, PID, process count, RAM, CPU and uptime.
+- Read `PROCS`/`DESC`/`ENABLED` from the script header without executing it; a script without `PROCS` is reported as a one-shot task, not as a failed service.
+- Mark the monitor itself, SSH access and the DNS resolver as protected so later bulk actions skip them.
+
 ## Unreleased — approved mockups and the final scope
 - Pin the approved dashboard and service-manager mockups in `docs/references/approved-ui/` with a SHA-256 manifest.
 - Allow binary files in the public-content guard only from that directory and only when they match the manifest.
