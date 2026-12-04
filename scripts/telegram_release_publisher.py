@@ -88,6 +88,11 @@ def validated_release(meta: object, tag: str, expected_asset: str) -> bool:
 # Short human-reviewed Russian summaries. Never publish raw English CHANGELOG
 # lines as Telegram announcements. Add a new entry when preparing each release.
 RELEASE_NOTES_RU = {
+    "1.2.28": [
+        "Панель показывает все службы платформы, а не только D2K и DoQ: состояние, PID, аптайм, автозапуск и логи.",
+        "Управление службами: запуск, остановка, перезапуск, автозапуск и массовые действия с подтверждением; монитор, SSH и DNS-резолвер защищены от выключения.",
+        "Релизы собирает единый издатель с проверкой exact-head CI и SHA-256 каждого файла.",
+    ],
     "1.2.27": [
         "Раздельные температуры CPU и Wi-Fi; проверено на Cudy KN-3811.",
         "Автоматическое обнаружение датчиков и история температур.",
