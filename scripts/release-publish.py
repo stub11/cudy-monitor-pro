@@ -374,6 +374,11 @@ def publish_release(gh: GitHub, *, plan: dict, assets_dir: Path, dry_run: bool =
             "body": body,
             "draft": False,
             "prerelease": prerelease,
+            # Only the Entware release may become "latest": the installer reads
+            # releases/latest/download/latest.txt, and the OpenWrt release does
+            # not carry that manifest. Letting GitHub pick the newest release
+            # silently broke Entware OTA once (1.2.28).
+            "make_latest": "true" if kind == "entware" else "false",
         })
         if status not in (201, 200) or not isinstance(release, dict):
             raise ReleaseError(f"cannot create release {tag}")
