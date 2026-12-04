@@ -10,30 +10,46 @@ async function check(engine,label){
   await page.waitForFunction(()=>typeof renderServiceState==='function');
   const result=await page.evaluate(()=>{
     const source=[
-      {name:'D2K',detected:true,installed:true,pid:812,processes:1,ram_mb:18.2,cpu_pct:1.3,uptime_sec:7200},
-      {name:'DoQ',detected:false,installed:true,pid:null,processes:0,ram_mb:0,cpu_pct:0,uptime_sec:null}
+      {id:'d2k',name:'d2k',desc:'обход DPI',category:'d2k_doq',state:'running',running:true,
+       enabled:true,protected:false,daemon:true,pid:812,processes:2,ram_mb:18.2,cpu_pct:1.3,uptime_sec:7200},
+      {id:'doqd',name:'doqd',desc:'',category:'d2k_doq',state:'stopped',running:false,
+       enabled:true,protected:true,daemon:true,pid:null,processes:0,uptime_sec:null}
     ];
     renderServiceState(source,false);
-    const a=document.querySelector('[data-service-metrics="D2K"]');
-    const b=document.querySelector('[data-service-metrics="DoQ"]');
-    const first=a?.textContent||'';
-    source[0]={...source[0],ram_mb:19.7,cpu_pct:2.8,uptime_sec:10900};
+    const row=()=>document.querySelector('tr[data-service-row="d2k"]');
+    const first=row();
+    const cells=first?[...first.children].map(cell=>cell.textContent.trim()):[];
+    const controlActions=document.querySelectorAll('[data-action="start"],[data-action="stop"],[data-action="restart"],[data-action="toggle-autostart"]').length;
     renderServiceState(source,false);
+    const stopped=document.querySelector('tr[data-service-row="doqd"]');
     return {
-      first,second:a?.textContent||'',
-      same:a===document.querySelector('[data-service-metrics="D2K"]'),
-      missing:b?.textContent||'',
-      noActions:document.querySelectorAll('[data-service]').length===0,
+      cells,
+      same:row()===first,
+      controlActions,
+      logButtons:document.querySelectorAll('tr[data-service-row] [data-action="logs"]').length,
+      rows:document.querySelectorAll('tr[data-service-row]').length,
+      stoppedCells:stopped?[...stopped.children].map(cell=>cell.textContent.trim()):[],
+      stoppedProtected:/защищена/.test(stopped?.textContent||''),
       overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth
     };
   });
-  assert.match(result.first,/PID 812.*CPU 1\.3%.*RAM 18\.2 МиБ.*Аптайм/,label+' process metrics');
-  assert.match(result.second,/CPU 2\.8%.*RAM 19\.7 МиБ/,label+' changing metrics');
-  assert.ok(result.same,label+' service DOM must not recreate on polls');
-  assert.equal(result.missing,'Данные процесса недоступны',label+' not installed process is unavailable');
-  assert.ok(result.noActions,label+' action controls disabled by default');
+  assert.ok(result.cells.length>=5,label+' service row has five cells');
+  assert.match(result.cells[0],/d2k/,label+' service name cell');
+  assert.match(result.cells[1],/Работает/,label+' service state cell');
+  assert.match(result.cells[1],/2 ч\. 0 мин\./,label+' service uptime cell');
+  assert.match(result.cells[2],/812/,label+' service PID cell');
+  assert.match(result.cells[2],/2 проц\./,label+' service process count cell');
+  assert.match(result.cells[3],/Включён/,label+' autostart cell');
+  assert.match(result.cells[4],/Логи/,label+' log action cell');
+  assert.ok(result.same,label+' service rows must not be recreated on identical polls');
+  assert.equal(result.controlActions,0,label+' control actions are disabled by default');
+  assert.equal(result.logButtons,2,label+' log button stays available without control permission');
+  assert.equal(result.rows,2,label+' every discovered service gets a row');
+  assert.match(result.stoppedCells[1],/Остановлена/,label+' stopped service state');
+  assert.equal(result.stoppedCells[2],'—',label+' stopped service has no PID');
+  assert.ok(result.stoppedProtected,label+' protected service is marked');
   assert.ok(result.overflow<=2,label+' no mobile document horizontal overflow');
-  console.log('PASS '+label+' service telemetry card');
+  console.log('PASS '+label+' service table');
  }finally{await browser.close();}
 }
 (async()=>{await check(chromium,'Chromium');await check(webkit,'WebKit');})().catch(e=>{console.error(e);process.exitCode=1;});

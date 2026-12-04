@@ -241,6 +241,28 @@ async function checkBrowser(engine, label, options = {}) {
     assert.ok(stableServices.changed,label+' must redraw controls when service state changes');
     assert.ok(stableServices.disabled,label+' must disable existing controls during an action');
 
+    // The services page must render its own table from /api/services.
+    const servicePage = await page.evaluate(async () => {
+      const previous=document.querySelector('.page:not(.hidden)')?.id||'overview';
+      openPage('services');
+      try {
+        await loadServices();
+        return {
+          categories:document.querySelectorAll('#servicecategories button').length,
+          table:Boolean(document.querySelector('#servicerows')),
+          logs:Boolean(document.querySelector('#servicelogs')),
+          search:Boolean(document.querySelector('#servicefilter')),
+          manager:document.querySelector('#servicesmanager')?.textContent||''
+        };
+      } finally {
+        openPage(previous);
+      }
+    });
+    assert.ok(servicePage.table&&servicePage.search&&servicePage.logs,
+      label+' must render the service table, search field and log panel');
+    assert.ok(servicePage.categories>=1,label+' must render at least the "all" service category');
+    assert.ok(servicePage.manager.length>0,label+' must describe the detected service manager');
+
     // Polling must not replace identical process rows; it should update
     // CPU/RAM values in place, remove exited PIDs, and respect sorting/filter.
     const processRows = await page.evaluate(() => {

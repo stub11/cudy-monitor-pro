@@ -16,12 +16,22 @@ async function run(engine,label){
       {name:'D2K',detected:true,installed:true,pid:812,ram_mb:12.4,cpu_pct:2.0,uptime_sec:7200},
       {name:'DoQ',detected:false,installed:true,pid:null}
     ]};
+    // Controls come from the discovered service list, not from the status payload.
+    const fakeServices={schema_version:1,manager:'entware',services:[
+      {id:'d2k',name:'d2k',desc:'',category:'d2k_doq',state:'running',running:true,
+       enabled:true,protected:false,daemon:true,pid:812,processes:1,ram_mb:12.4,cpu_pct:2.0,uptime_sec:7200},
+      {id:'doqd',name:'doqd',desc:'',category:'d2k_doq',state:'stopped',running:false,
+       enabled:true,protected:true,daemon:true,pid:null,processes:0,uptime_sec:null}
+    ]};
     let mode='ok';
     window.fetch=(url,opts)=>url==='/api/status'?
       Promise.resolve(mode==='unauthorized'?{ok:false,status:401}:
         mode==='offline'?Promise.reject(new Error('network offline')):
-        {ok:true,status:200,json:async()=>fake}):originalFetch(url,opts);
+        {ok:true,status:200,json:async()=>fake}):
+      url==='/api/services'?Promise.resolve({ok:true,status:200,json:async()=>fakeServices}):
+      originalFetch(url,opts);
     try{
+      await loadServices();
       await poll();
       const button=document.querySelector('#servicerows [data-service]');
       const initial=!!button&&!button.disabled;

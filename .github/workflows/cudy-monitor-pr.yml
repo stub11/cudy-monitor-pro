@@ -1,4 +1,4 @@
-﻿name: Rust regression checks (pull requests)
+name: Rust regression checks (pull requests)
 on:
   pull_request:
     paths:
@@ -82,9 +82,13 @@ jobs:
           ui = Path("web/index.html").read_text()
           assert "AURORA DASHBOARD v2" in ui
           assert "servicebadges" in ui
-          assert "renderServiceState(d.services||[],d.service_actions_enabled===true)" in ui
-          assert "if(serviceRowsSignature!==signature)" in ui
-          assert "statusChips.replaceChildren(...services.map(" in ui
+          assert "renderServiceState(d.services||[],d.service_actions_enabled===true,{table:false})" in ui
+          assert "if(serviceRowsSignature!==tableSignature)" in ui
+          assert "statusChips.replaceChildren(...normalized.map(" in ui
+          assert 'id="servicerows"' in ui
+          assert "data-service-row=" in ui
+          assert "async function loadServices()" in ui
+          assert "/api/services" in ui
           assert ui.count('class="nav-symbol" aria-hidden="true"') == 8
           assert "@media(max-width:650px)" in ui
           assert "prefers-reduced-motion:reduce" in ui
