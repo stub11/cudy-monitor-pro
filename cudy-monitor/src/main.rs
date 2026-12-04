@@ -1,7 +1,7 @@
 use std::{collections::{HashMap,VecDeque},fs,io::{Read,Write},os::unix::fs::{OpenOptionsExt,PermissionsExt},net::{TcpListener,TcpStream},process::Command,sync::{mpsc::{sync_channel,TrySendError},Arc,Mutex},thread,time::{Duration,Instant}};
 const PAGE:&str=include_str!("../web/index.html");
 static SERVICE_BUSY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
-static LAST_SAMPLE_AT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static LAST_SAMPLE_AT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
 #[derive(Clone,Default)] struct Cpu { total:u64,idle:u64 }
 #[derive(Clone,Default)] struct Net { rx:u64,tx:u64 }
 #[derive(Clone)] struct Sample {sec:u64,cpu:f64,ram:f64,temp:Option<f64>,cpu_temp:Option<f64>,wifi_temp:Option<f64>}
@@ -314,7 +314,7 @@ fn sample(state:&Arc<Mutex<State>>){
     let di=nc.idle.saturating_sub(s.cpu.idle);
     let secs=now.duration_since(s.last).as_secs_f64().max(0.2);
     s.current_cpu=cpu_percent(dt,di);
-    LAST_SAMPLE_AT.store(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or(0),std::sync::atomic::Ordering::Relaxed);
+    LAST_SAMPLE_AT.store(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as usize).unwrap_or(0),std::sync::atomic::Ordering::Relaxed);
     s.pid_usage=pid_now.iter().map(|(pid,total)|{
         let delta=s.pid_ticks.get(pid).map(|old|total.saturating_sub(*old)).unwrap_or(0);
         (*pid,if dt>0{(100.0*delta as f64/dt as f64).min(100.0)}else{0.0})
