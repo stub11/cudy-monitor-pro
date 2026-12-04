@@ -1,5 +1,10 @@
 # Cudy Monitor Pro — Release notes
 
+## Unreleased — approved mockups and the final scope
+- Pin the approved dashboard and service-manager mockups in `docs/references/approved-ui/` with a SHA-256 manifest.
+- Allow binary files in the public-content guard only from that directory and only when they match the manifest.
+- Record the ten mandatory final-version requirements and the service-manager design (platform manager, categories, bulk actions, package updates).
+
 ## Unreleased — one controlled release publisher
 - Add `.github/workflows/release-publish.yml`: manual channel choice (`testing` by default, or `stable`).
 - Refuse to publish outside `main`, off a stale commit, without green exact-head CI, without reviewed release notes, or over an existing tag or release.

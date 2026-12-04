@@ -1,0 +1,24 @@
+{
+  "schema": "cudy-monitor-pro/approved-ui/1",
+  "approved_at": "2026-12-04",
+  "approved_by": "project owner",
+  "note": "All values shown inside these mockups are synthetic demo data: interface addresses, MAC addresses and service names are examples, not a live router export.",
+  "files": [
+    {
+      "name": "monitor-pro-dashboard-1.3.0.png",
+      "role": "primary dashboard direction (final visual style)",
+      "width": 1536,
+      "height": 1024,
+      "bytes": 1988983,
+      "sha256": "dc68a8ba9c78b3684027c05995b6083ed8144afd73d3995f43360b28ec739a46"
+    },
+    {
+      "name": "monitor-pro-services-1.3.0.png",
+      "role": "service manager page (full service control)",
+      "width": 1536,
+      "height": 1024,
+      "bytes": 2176705,
+      "sha256": "55b29d055e3c2c4ae4d482ec8025eac3a33cc15d878cf45f8350d752a9b4bcfc"
+    }
+  ]
+}
