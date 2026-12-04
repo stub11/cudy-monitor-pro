@@ -1186,6 +1186,12 @@ function openPage(id){
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>openPage(b.dataset.page));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>openPage(b.dataset.go));
+// Deep link: ?page=services opens that page directly, which also lets the CI
+// screenshot job capture every route instead of only the overview.
+{
+ const requested=new URLSearchParams(location.search).get('page');
+ if(requested&&pageTitles[requested])openPage(requested);
+}
 const apiFetch=window.fetch.bind(window);
 window.fetch=(url,options={})=>{
  if(typeof url==='string'&&url.startsWith('/api/')&&!url.startsWith('/api/auth/status')){
