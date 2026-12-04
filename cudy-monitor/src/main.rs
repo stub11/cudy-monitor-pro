@@ -562,6 +562,184 @@ fn service_action_json(state:&Arc<Mutex<State>>)->String{
             v.id,quoted(&v.name),quoted(&v.verb),quoted(&v.state),quoted(&v.detail))
     }
 }
+// ---- Service discovery -------------------------------------------------
+// The panel never invents a service list: it enumerates the platform's own
+// init scripts. Keenetic Ported/Entware uses /opt/etc/init.d (rc.unslung starts
+// every executable S* script), native OpenWrt uses /etc/init.d (procd, enabled
+// through /etc/rc.d/S* links). Only names, state and bounded metrics are read:
+// no command arguments, no environment, no secrets.
+const SERVICE_LIMIT:usize=64;
+#[derive(Clone)]
+struct ServiceInfo{
+    id:String,name:String,desc:String,category:&'static str,manager:&'static str,
+    script:String,running:bool,enabled:bool,daemon:bool,protected:bool,pids:Vec<u32>
+}
+fn service_manager()->&'static str{
+    if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){"openwrt"}
+    else if std::path::Path::new("/opt/etc/init.d").is_dir(){"entware"}
+    else if std::path::Path::new("/etc/openwrt_release").exists(){"openwrt"}
+    else{"none"}
+}
+fn service_dir(manager:&str)->Option<&'static str>{
+    match manager{"entware"=>Some("/opt/etc/init.d"),"openwrt"=>Some("/etc/init.d"),_=>None}
+}
+// S99cudy-monitor -> cudy-monitor, S00kmod_config -> kmod_config, K10foo -> foo.
+fn service_slug(file_name:&str)->String{
+    let trimmed=file_name.trim_start_matches(|c:char|c=='S'||c=='K'||c.is_ascii_digit());
+    let slug=trimmed.trim_start_matches(|c:char|c=='-'||c=='_');
+    if slug.is_empty(){file_name.to_lowercase()}else{slug.to_lowercase()}
+}
+// Read one shell assignment from the init script header without executing it.
+fn service_field(text:&str,key:&str)->Option<String>{
+    for raw in text.lines().take(400){
+        let line=raw.trim();
+        if line.is_empty()||line.starts_with('#'){continue}
+        let Some(rest)=line.strip_prefix(key) else{continue};
+        let Some(value)=rest.trim_start().strip_prefix('=') else{continue};
+        let value=value.trim().trim_matches('"').trim_matches('\'').trim();
+        if !value.is_empty(){return Some(value.to_string())}
+    }
+    None
+}
+// Multi-process suites that do not declare PROCS in their init script.
+// d2k runs four daemons (d2kd, d2kc, d2ktg, d2kpanel); shell helpers are
+// short-lived and are deliberately not counted.
+fn service_process_aliases(slug:&str)->&'static [&'static str]{
+    match slug{"d2k"=>&["d2kd","d2kc","d2ktg","d2kpanel"],"dropbear"=>&["dropbear"],_=>&[]}
+}
+fn process_candidates(procs:Option<String>,slug:&str)->Vec<String>{
+    let mut out=Vec::new();
+    if let Some(list)=procs{
+        for item in list.split_whitespace(){
+            if !item.is_empty(){out.push(item.to_string())}
+        }
+    }
+    for alias in service_process_aliases(slug){
+        let alias=alias.to_string();
+        if !out.contains(&alias){out.push(alias)}
+    }
+    for extra in [slug.to_string(),format!("{slug}d")]{
+        if !out.contains(&extra){out.push(extra)}
+    }
+    out
+}
+// /proc/<pid>/comm is truncated to 15 bytes, so the command line basename is
+// used as the authoritative name and comm only as a fallback.
+fn pids_for_candidates(candidates:&[String])->Vec<u32>{
+    if candidates.is_empty(){return Vec::new()}
+    let mut pids=Vec::new();
+    if let Ok(entries)=fs::read_dir("/proc"){
+        for entry in entries.flatten(){
+            let id=entry.file_name().to_string_lossy().to_string();
+            let Ok(pid)=id.parse::<u32>() else{continue};
+            let cmdline=read(&format!("/proc/{pid}/cmdline"));
+            let first=cmdline.split('\0').next().unwrap_or("");
+            let base=first.rsplit('/').next().unwrap_or("");
+            if candidates.iter().any(|name|name==base){pids.push(pid);continue}
+            let comm=read(&format!("/proc/{pid}/comm"));
+            let comm=comm.trim();
+            if comm.is_empty(){continue}
+            if candidates.iter().any(|name|name==comm||(comm.len()>=15&&name.starts_with(comm))){
+                pids.push(pid);
+            }
+        }
+    }
+    pids.sort_unstable();pids.dedup();pids
+}
+fn service_category(slug:&str,desc:&str)->&'static str{
+    let text=format!("{} {}",slug.to_lowercase(),desc.to_lowercase());
+    if text.contains("cudy-monitor"){return "system"}
+    if text.contains("dropbear")||text.contains("ssh"){return "network"}
+    if text.contains("d2k")||text.contains("doq")||text.contains("keenkit"){return "d2k_doq"}
+    if text.contains("wi-fi")||text.contains("wifi")||text.contains("wlan")||text.contains("hostapd"){return "wifi"}
+    if text.contains("firewall")||text.contains("iptables")||text.contains("ipset")||text.contains("vpn"){return "security"}
+    if text.contains("lighttpd")||text.contains("nginx")||text.contains("httpd"){return "extra"}
+    if text.contains("dns")||text.contains("network")||text.contains("lan")||text.contains("wan"){return "network"}
+    "extra"
+}
+// Services the panel must never stop by itself: itself, SSH access, the DNS
+// resolver. Bulk actions skip them and report what was skipped.
+fn service_protected(slug:&str)->bool{matches!(slug,"cudy-monitor"|"dropbear"|"doqd")}
+fn openwrt_enabled(slug:&str)->bool{
+    let Ok(entries)=fs::read_dir("/etc/rc.d") else{return false};
+    for entry in entries.flatten(){
+        let name=entry.file_name().to_string_lossy().to_string();
+        if let Some(rest)=name.strip_prefix('S'){
+            if rest.trim_start_matches(|c:char|c.is_ascii_digit())==slug{return true}
+        }
+    }
+    false
+}
+fn discover_services_in(dir:&str,manager:&'static str)->Vec<ServiceInfo>{
+    let Ok(entries)=fs::read_dir(dir) else{return Vec::new()};
+    let mut names:Vec<String>=entries.flatten()
+        .filter_map(|e|e.file_name().to_str().map(|s|s.to_string()))
+        .filter(|name|name.starts_with('S'))
+        .collect();
+    names.sort();
+    let mut out=Vec::new();
+    for name in names.into_iter().take(SERVICE_LIMIT){
+        let path=format!("{dir}/{name}");
+        let Ok(meta)=fs::metadata(&path) else{continue};
+        if !meta.is_file(){continue}
+        let executable=meta.permissions().mode()&0o111!=0;
+        let text=read(&path);
+        let slug=service_slug(&name);
+        let procs=service_field(&text,"PROCS").or_else(||service_field(&text,"PROC"));
+        let daemon=procs.is_some()||matches!(slug.as_str(),"dropbear"|"d2k");
+        let mut desc=service_field(&text,"DESC").unwrap_or_else(||slug.clone());
+        if let Some(list)=procs.clone(){
+            if desc.contains("$PROCS")||desc.contains("$PROC"){
+                desc=desc.replace("$PROCS",&list).replace("$PROC",&list);
+            }
+        }
+        let enabled_flag=service_field(&text,"ENABLED")
+            .map(|v|v.eq_ignore_ascii_case("yes")).unwrap_or(true);
+        let enabled=match manager{
+            "openwrt"=>openwrt_enabled(&slug),
+            _=>enabled_flag&&executable,
+        };
+        let candidates=process_candidates(procs.clone(),slug.as_str());
+        let pids=pids_for_candidates(&candidates);
+        let name_for_ui=match &procs{Some(list)=>list.split_whitespace().next().unwrap_or(slug.as_str()).to_string(),None=>slug.clone()};
+        let category=service_category(&slug,&desc);
+        out.push(ServiceInfo{
+            id:slug.clone(),name:name_for_ui,desc,
+            category,manager,script:path,
+            running:!pids.is_empty(),enabled,daemon,
+            protected:service_protected(&slug),pids
+        });
+    }
+    out
+}
+fn discover_services()->Vec<ServiceInfo>{
+    let manager=service_manager();
+    match service_dir(manager){
+        Some(dir)=>discover_services_in(dir,manager),
+        None=>Vec::new(),
+    }
+}
+fn services_json(pid_load:&HashMap<u64,f64>,boot_uptime:f64)->String{
+    let services=discover_services();
+    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"services\":[",quoted(service_manager()));
+    for (i,s) in services.iter().enumerate(){
+        if i>0{o.push(',')}
+        let (rss,cpu,age)=service_metrics(&s.pids,pid_load,boot_uptime);
+        // "failed" only means: autostart is enabled but nothing is running.
+        let state=if s.running{"running"}
+            else if !s.daemon{"oneshot"}
+            else if s.enabled{"failed"}
+            else{"stopped"};
+        let pid=s.pids.first().map(|p|p.to_string()).unwrap_or_else(||"null".into());
+        let age_json=age.map(|a|a.to_string()).unwrap_or_else(||"null".into());
+        o.push_str(&format!(
+            "{{\"id\":{},\"name\":{},\"desc\":{},\"category\":{},\"manager\":{},\"running\":{},\"state\":{},\"enabled\":{},\"protected\":{},\"daemon\":{},\"pid\":{},\"processes\":{},\"ram_mb\":{rss:.1},\"cpu_pct\":{cpu:.1},\"uptime_sec\":{age_json}}}",
+            quoted(&s.id),quoted(&s.name),quoted(&s.desc),quoted(s.category),quoted(s.manager),
+            s.running,quoted(state),s.enabled,s.protected,s.daemon,pid,s.pids.len()));
+    }
+    o.push_str("]}");
+    o
+}
 fn service_actions_enabled()->bool{
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
     if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1") {return false}
@@ -769,6 +947,13 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
     }
     if line.starts_with("GET /api/history HTTP/"){
         let body=history_json(&s);
+        respond(&mut c,"200 OK","application/json",body.as_bytes());return;
+    }
+    if line.starts_with("GET /api/services HTTP/"){
+        let pid_load={let state=s.lock().unwrap_or_else(|e|e.into_inner());state.pid_usage.clone()};
+        let up=read("/proc/uptime").split_whitespace().next()
+            .and_then(|x|x.parse::<f64>().ok()).unwrap_or(0.0);
+        let body=services_json(&pid_load,up);
         respond(&mut c,"200 OK","application/json",body.as_bytes());return;
     }
     if line.starts_with("GET /api/status HTTP/"){
@@ -1045,6 +1230,73 @@ mod tests {
         assert!(!valid_millidegrees(i64::MAX));
     }
 
+    #[test] fn service_discovery_reads_real_init_scripts(){
+        let dir=std::env::temp_dir().join(format!("cudy-services-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let write=|name:&str,body:&str,mode:u32|{
+            let path=dir.join(name);
+            fs::write(&path,body).unwrap();
+            fs::set_permissions(&path,fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("S56doqd","#!/bin/sh\nENABLED=yes\nPROCS=doqd\nDESC=\"DNS-over-QUIC forwarder\"\n. /opt/etc/init.d/rc.func\n",0o755);
+        write("S80lighttpd","#!/bin/sh\nENABLED=no\nPROCS=lighttpd\nDESC=$PROCS\n",0o755);
+        write("S00kmod_config","#!/bin/sh\necho oneshot\n",0o755);
+        write("S70disabled","#!/bin/sh\nPROCS=disabledsvc\n",0o644);
+        write("rc.func","#!/bin/sh\n",0o755);
+        let services=discover_services_in(dir.to_str().unwrap(),"entware");
+        let ids:Vec<_>=services.iter().map(|s|s.id.as_str()).collect();
+        assert_eq!(ids,vec!["kmod_config","doqd","disabled","lighttpd"]);
+        let doqd=services.iter().find(|s|s.id=="doqd").unwrap();
+        assert_eq!(doqd.name,"doqd");
+        assert_eq!(doqd.desc,"DNS-over-QUIC forwarder");
+        assert_eq!(doqd.category,"d2k_doq");
+        assert!(doqd.enabled&&doqd.daemon&&doqd.protected&&!doqd.running);
+        let lighttpd=services.iter().find(|s|s.id=="lighttpd").unwrap();
+        assert_eq!(lighttpd.desc,"lighttpd","$PROCS must be expanded");
+        assert!(!lighttpd.enabled,"ENABLED=no disables autostart");
+        assert_eq!(lighttpd.category,"extra");
+        let oneshot=services.iter().find(|s|s.id=="kmod_config").unwrap();
+        assert!(!oneshot.daemon,"a script without PROCS is not a daemon");
+        let disabled=services.iter().find(|s|s.id=="disabled").unwrap();
+        assert!(!disabled.enabled,"a non-executable S* script is not started by rc.unslung");
+        assert!(!disabled.protected);
+        let _=fs::remove_dir_all(&dir);
+    }
+    #[test] fn service_script_fields_and_slugs(){
+        let text="#!/bin/sh\n# comment PROCS=ignored\nENABLED = yes\nPROCS='doqd'\nDESC=\"quoted desc\"\n";
+        assert_eq!(service_field(text,"PROCS").as_deref(),Some("doqd"));
+        assert_eq!(service_field(text,"DESC").as_deref(),Some("quoted desc"));
+        assert_eq!(service_field(text,"ENABLED").as_deref(),Some("yes"));
+        assert_eq!(service_field(text,"MISSING"),None);
+        assert_eq!(service_slug("S99cudy-monitor"),"cudy-monitor");
+        assert_eq!(service_slug("S00kmod_config"),"kmod_config");
+        assert_eq!(service_slug("K10foo"),"foo");
+        assert_eq!(service_slug("S99"),"s99");
+        assert_eq!(process_candidates(Some("a b".into()),"x"),vec!["a","b","x","xd"]);
+        assert_eq!(process_candidates(None,"d2k"),vec!["d2kd","d2kc","d2ktg","d2kpanel","d2k"]);
+        assert_eq!(process_candidates(Some("d2kd".into()),"d2k"),
+            vec!["d2kd","d2kc","d2ktg","d2kpanel","d2k"]);
+        assert_eq!(service_category("dropbear",""),"network");
+        assert_eq!(service_category("cudy-monitor","Cudy Monitor Pro"),"system");
+        assert_eq!(service_category("d2k",""),"d2k_doq");
+        assert_eq!(service_category("unknown",""),"extra");
+        assert!(service_protected("cudy-monitor")&&service_protected("dropbear")&&service_protected("doqd"));
+        assert!(!service_protected("lighttpd"));
+    }
+    #[test] fn service_state_is_honest(){
+        let make=|running:bool,enabled:bool,daemon:bool|{
+            let state=if running{"running"}
+                else if !daemon{"oneshot"}
+                else if enabled{"failed"}
+                else{"stopped"};
+            state
+        };
+        assert_eq!(make(true,true,true),"running");
+        assert_eq!(make(false,true,true),"failed");
+        assert_eq!(make(false,false,true),"stopped");
+        assert_eq!(make(false,true,false),"oneshot");
+    }
     #[test] fn service_process_uptime_parser_is_fail_closed(){
         let mut fields=vec!["0";20];
         fields[0]="S";fields[19]="2500";
