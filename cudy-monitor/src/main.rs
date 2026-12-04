@@ -368,7 +368,7 @@ fn sample(state:&Arc<Mutex<State>>){
 fn history_json(state:&Arc<Mutex<State>>)->String {
     let points={let s=state.lock().unwrap_or_else(|e|e.into_inner());s.history.iter().cloned().collect::<Vec<_>>()};
     let mut out=String::with_capacity(points.len()*56+40);
-    out.push_str("{\"interval_sec\":10,\"max_points\":1080,\"points\":[");
+    out.push_str("{\"schema_version\":1,\"interval_sec\":10,\"max_points\":1080,\"points\":[");
     for (i,p) in points.iter().enumerate(){
         if i>0 {out.push(',');}
         let t=p.temp.map(|t|format!("{t:.1}")).unwrap_or_else(||"null".into());
