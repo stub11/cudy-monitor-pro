@@ -422,6 +422,17 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(any(name.startswith("mipsel-") for name in testing))
         self.assertFalse(any(name.startswith("mipsel-") for name in stable))
 
+    def test_only_the_entware_release_may_become_latest(self):
+        tmp, dist, plan = self.prepare(channel="stable")
+        with tmp:
+            gh = FakeGitHub(base_rules())
+            rp.publish_release(gh, plan=plan, assets_dir=dist)
+        posts = [call[2] for call in gh.calls if call[0] == "POST"]
+        by_tag = {item["tag_name"]: item for item in posts}
+        assert by_tag[f"cudy-monitor-v{VERSION}"]["make_latest"] == "true"
+        assert by_tag[f"cudy-monitor-openwrt-v{VERSION}"]["make_latest"] == "false", \
+            "the OpenWrt release must not take the latest flag: Entware OTA reads releases/latest/download/latest.txt"
+
     def test_release_digests_cover_every_uploaded_file(self):
         tmp, dist, plan = self.prepare()
         with tmp:
