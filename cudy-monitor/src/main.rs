@@ -580,8 +580,13 @@ fn service_manager()->&'static str{
     else if std::path::Path::new("/etc/openwrt_release").exists(){"openwrt"}
     else{"none"}
 }
-fn service_dir(manager:&str)->Option<&'static str>{
-    match manager{"entware"=>Some("/opt/etc/init.d"),"openwrt"=>Some("/etc/init.d"),_=>None}
+// The directory can be redirected only by an absolute path that exists, which
+// keeps the panel usable in tests without weakening production discovery.
+fn service_dir(manager:&str)->Option<String>{
+    if let Ok(custom)=std::env::var("CUDY_MONITOR_SERVICE_DIR"){
+        if custom.starts_with('/') && std::path::Path::new(&custom).is_dir(){return Some(custom)}
+    }
+    match manager{"entware"=>Some("/opt/etc/init.d".into()),"openwrt"=>Some("/etc/init.d".into()),_=>None}
 }
 // S99cudy-monitor -> cudy-monitor, S00kmod_config -> kmod_config, K10foo -> foo.
 fn service_slug(file_name:&str)->String{
@@ -715,7 +720,7 @@ fn discover_services_in(dir:&str,manager:&'static str)->Vec<ServiceInfo>{
 fn discover_services()->Vec<ServiceInfo>{
     let manager=service_manager();
     match service_dir(manager){
-        Some(dir)=>discover_services_in(dir,manager),
+        Some(dir)=>discover_services_in(&dir,manager),
         None=>Vec::new(),
     }
 }
@@ -1074,10 +1079,10 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         }
         // 1.2.27 pages used the short ids "d2k" and "doq"; keep them working.
         let id=match requested{"doq"=>"doqd",other=>other};
-        let Some(service)=discover_services().into_iter().find(|s|s.id==id) else{
-            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unknown service\"}");return;
-        };
         if line.starts_with("GET "){
+            let Some(service)=discover_services().into_iter().find(|s|s.id==id) else{
+                respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unknown service\"}");return;
+            };
             if verb!="logs"{
                 respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service request\"}");return;
             }
@@ -1086,19 +1091,24 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
             let body=service_logs_json(&service,limit);
             respond(&mut c,"200 OK","application/json",body.as_bytes());return;
         }
-        if !matches!(verb,"start"|"stop"|"restart"|"enable"|"disable"){
-            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service action\"}");return;
-        }
+        // Authorization is checked before the service is looked up, so a
+        // disabled panel or a foreign origin never reveals which units exist.
         if !service_actions_enabled() {
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service control disabled\"}");return;
         }
-        if !service_action_allowed(&service.id,verb){
-            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service is protected\"}");return;
+        if !matches!(verb,"start"|"stop"|"restart"|"enable"|"disable"){
+            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service action\"}");return;
         }
         let header=|key:&str|->String{request.lines().find_map(|l|l.split_once(':').filter(|(k,_)|k.eq_ignore_ascii_case(key)).map(|(_,v)|v.trim().to_string())).unwrap_or_default()};
         let host=header("Host");let origin=header("Origin");
         if host!=addr_for_host(&c) || origin!=format!("http://{host}") || header("X-Monitor-Action")!=verb{
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
+        }
+        let Some(service)=discover_services().into_iter().find(|s|s.id==id) else{
+            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unknown service\"}");return;
+        };
+        if !service_action_allowed(&service.id,verb){
+            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service is protected\"}");return;
         }
         if !std::path::Path::new(&service.script).is_file(){
             respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"service script not found\"}");return;

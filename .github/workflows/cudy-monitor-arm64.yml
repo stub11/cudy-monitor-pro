@@ -119,18 +119,22 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://evil.invalid' -H 'X-Monitor-Action: restart' "$endpoint")" = 403
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H 'X-Monitor-Action: restart' 'http://127.0.0.1:18239/api/service/unknown/restart')" = 404
           # Explicit start/stop/restart require a valid same-origin action header.
+          # The service list is discovered from the platform, so on a CI host
+          # without router init scripts these ids are unknown (404), not 503.
           for service in d2k doq; do
             for operation in start stop restart; do
               path="http://127.0.0.1:18239/api/service/$service/$operation"
               test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$path")" = 403
               test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://evil.invalid' -H "X-Monitor-Action: $operation" "$path")" = 403
               test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H 'X-Monitor-Action: wrong' "$path")" = 403
-              test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H "X-Monitor-Action: $operation" "$path")" = 503
+              test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H "X-Monitor-Action: $operation" "$path")" = 404
             done
           done
           curl -fsS http://127.0.0.1:18239/api/status | python3 -c 'import sys,json;assert json.load(sys.stdin)["service_actions_enabled"] is True'
-          # CI hosts do not carry a privileged router service script.
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H 'X-Monitor-Action: restart' "$endpoint")" = 503
+          # Discovery is read-only and must answer even when nothing is installed.
+          curl -fsS http://127.0.0.1:18239/api/services | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["schema_version"]==1 and isinstance(x["services"],list) and x["manager"] in ("entware","openwrt","none")'
+          # CI hosts do not carry the router service scripts.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: http://127.0.0.1:18239' -H 'X-Monitor-Action: restart' "$endpoint")" = 404
       - name: Native OpenWrt update controls remain read-only
         shell: bash
         run: |
