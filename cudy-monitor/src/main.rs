@@ -381,7 +381,7 @@ fn history_json(state:&Arc<Mutex<State>>)->String {
 }
 fn network_history_json(state:&Arc<Mutex<State>>,iface:&str)->String{
     let points={let s=state.lock().unwrap_or_else(|e|e.into_inner());s.net_histories.get(iface).map(|x|x.iter().cloned().collect::<Vec<_>>()).unwrap_or_default()};
-    let mut out=format!("{{\"interface\":{},\"interval_sec\":2,\"max_points\":150,\"points\":[",quoted(iface));
+    let mut out=format!("{{\"schema_version\":1,\"interface\":{},\"interval_sec\":2,\"max_points\":150,\"points\":[",quoted(iface));
     for (i,p) in points.iter().enumerate(){
         if i>0{out.push(',');}
         out.push_str(&format!("[{},{:.0},{:.0}]",p.sec,p.rx,p.tx));
@@ -590,7 +590,7 @@ fn log_entries(source:&str,include_cli_sessions:bool)->(String,Vec<(u64,String)>
 }
 fn diagnostics_json(source:&str,include_cli_sessions:bool)->String{
     let (source,events,available)=log_entries(source,include_cli_sessions);
-    let mut out=format!("{{\"source\":{},\"max_events\":80,\"redacted\":true,\"available\":{available},\"events\":[",quoted(&source));
+    let mut out=format!("{{\"schema_version\":1,\"source\":{},\"max_events\":80,\"redacted\":true,\"available\":{available},\"events\":[",quoted(&source));
     for (i,(ts,msg)) in events.iter().enumerate(){
         if i>0{out.push(',');}
         out.push_str(&format!("[{},{}]",ts,quoted(msg)));
