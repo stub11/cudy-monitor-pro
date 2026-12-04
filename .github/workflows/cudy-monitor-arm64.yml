@@ -266,10 +266,16 @@ jobs:
           sh scripts/build-ipk.sh target/aarch64-unknown-linux-musl/release/cudy-monitor-pro "$VERSION" /tmp/cudy-package
           IPK="/tmp/cudy-package/cudy-monitor-pro_$VERSION-1_aarch64-3.10.ipk"
           test -s "$IPK"
-          ar t "$IPK" | grep -q '^control.tar.gz$'
-          ar p "$IPK" control.tar.gz | tar -xzOf - ./control | grep -q 'Architecture: aarch64-3.10'
-          ar p "$IPK" data.tar.gz | tar -tzf - | grep -q 'opt/share/cudy-monitor/openwrt-procd'
-          ar p "$IPK" data.tar.gz | tar -tzf - | grep -q 'opt/share/cudy-monitor/detect-lan.sh'
+          # Read the whole archive into a variable before grepping. With
+          # `pipefail`, `grep -q` exits on the first match and the still
+          # writing `tar` dies with SIGPIPE, which made this check flaky.
+          AR_CONTENTS="$(ar t "$IPK")"
+          grep -q '^control.tar.gz$' <<<"$AR_CONTENTS"
+          CONTROL="$(ar p "$IPK" control.tar.gz | tar -xzOf - ./control)"
+          grep -q 'Architecture: aarch64-3.10' <<<"$CONTROL"
+          DATA_LIST="$(ar p "$IPK" data.tar.gz | tar -tzf -)"
+          grep -q 'opt/share/cudy-monitor/openwrt-procd' <<<"$DATA_LIST"
+          grep -q 'opt/share/cudy-monitor/detect-lan.sh' <<<"$DATA_LIST"
           ar p "$IPK" control.tar.gz | tar -xzOf - ./postinst | sh -n
           ar p "$IPK" control.tar.gz | tar -xzOf - ./prerm | sh -n
       - name: Upload Entware IPK
