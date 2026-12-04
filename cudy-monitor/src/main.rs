@@ -891,7 +891,7 @@ fn log_matches(line:&str,needles:&[String])->bool{
     needles.iter().any(|needle|{
         if needle.len()<=2{return false}
         if low.contains(needle){return true}
-        let spaced=needle.replace('-',' ');
+        let spaced=needle.replace('-'," ");
         spaced!=*needle&&low.contains(&spaced)
     })
 }
