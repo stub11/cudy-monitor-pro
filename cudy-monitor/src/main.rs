@@ -740,6 +740,77 @@ fn services_json(pid_load:&HashMap<u64,f64>,boot_uptime:f64)->String{
     o.push_str("]}");
     o
 }
+// Policy for the panel's own controls. The monitor cannot stop or restart
+// itself from its own request handler, and SSH must never be switched off from
+// a tokenless LAN page. The DNS resolver keeps its 90 s watchdog, so only
+// disabling its autostart is refused. Bulk actions skip every protected service.
+fn service_action_allowed(id:&str,verb:&str)->bool{
+    match (id,verb){
+        ("cudy-monitor"|"cudy-monitor-pro",_)=>false,
+        ("dropbear",_)=>false,
+        ("doqd","disable")=>false,
+        _=>true,
+    }
+}
+fn pids_for_service(id:&str)->Vec<u32>{
+    discover_services().into_iter().find(|s|s.id==id).map(|s|s.pids).unwrap_or_default()
+}
+fn record_event(s:&Arc<Mutex<State>>,detail:String){
+    let mut st=s.lock().unwrap_or_else(|e|e.into_inner());
+    let elapsed=st.boot.elapsed().as_secs();
+    if st.events.len()>=80{st.events.pop_front();}
+    st.events.push_back((elapsed,detail));
+}
+// Autostart uses the platform's own mechanism: procd enable/disable on native
+// OpenWrt, the executable bit on Entware because rc.unslung starts only
+// executable S* scripts. Vendor script contents are never edited.
+fn service_set_autostart(service:&ServiceInfo,enable:bool)->Result<(),String>{
+    if service.manager=="openwrt"{
+        let script=format!("/etc/init.d/{}",service.id);
+        let mut child=Command::new(&script).arg(if enable{"enable"}else{"disable"})
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?;
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop {
+            match child.try_wait(){
+                Ok(Some(status))=>return if status.success(){Ok(())}else{Err("init script rejected the change".into())},
+                Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(100)),
+                Ok(None)=>{let _=child.kill();let _=child.wait();return Err("init script timed out".into())},
+                Err(err)=>{let _=child.kill();let _=child.wait();return Err(err.to_string())},
+            }
+        }
+    }
+    let meta=fs::metadata(&service.script).map_err(|e|e.to_string())?;
+    let mut mode=meta.permissions().mode();
+    if enable{mode|=0o111}else{mode&=!0o111}
+    fs::set_permissions(&service.script,fs::Permissions::from_mode(mode)).map_err(|e|e.to_string())
+}
+fn service_logs_json(service:&ServiceInfo,limit:usize)->String{
+    let mut source=String::new();
+    let mut content=String::new();
+    for path in [format!("/opt/var/log/{}.log",service.id),
+                 format!("/opt/var/log/{}.log",service.name),
+                 format!("/var/log/{}.log",service.id)]{
+        if std::path::Path::new(&path).is_file(){source=path;content=read(&source);break}
+    }
+    if source.is_empty() && service.manager=="openwrt"{
+        if let Ok(out)=Command::new("logread").arg("-e").arg(&service.id).output(){
+            let text=String::from_utf8_lossy(&out.stdout).to_string();
+            if !text.trim().is_empty(){source="logread".into();content=text}
+        }
+    }
+    let state=if source.is_empty(){"unavailable"}else if content.trim().is_empty(){"empty"}else{"ok"};
+    let mut tail:Vec<&str>=content.lines().filter(|line|!line.trim().is_empty()).collect();
+    if tail.len()>limit{tail=tail.split_off(tail.len()-limit)}
+    let mut o=format!("{{\"service\":{},\"state\":{},\"source\":{},\"lines\":[",
+        quoted(&service.id),quoted(state),quoted(&source));
+    for (i,line) in tail.iter().enumerate(){
+        if i>0{o.push(',')}
+        o.push_str(&quoted(&sanitize_diag(line)));
+    }
+    o.push_str("]}");
+    o
+}
 fn service_actions_enabled()->bool{
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
     if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1") {return false}
@@ -989,61 +1060,109 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         return;
     }
     // Service actions are strictly allowlisted and disabled unless opted in on the router.
-    if line.starts_with("POST /api/service/"){
+    if line.starts_with("POST /api/service/") || line.starts_with("GET /api/service/"){
+        let target=line.split_whitespace().nth(1).unwrap_or("");
+        let Some(rest)=target.strip_prefix("/api/service/") else{
+            respond(&mut c,"400 Bad Request","application/json",b"{\"error\":\"invalid service path\"}");return;
+        };
+        let (path,query)=rest.split_once('?').unwrap_or((rest,""));
+        let mut parts=path.split('/');
+        let requested=parts.next().unwrap_or("");
+        let verb=parts.next().unwrap_or("");
+        if requested.is_empty() || parts.next().is_some(){
+            respond(&mut c,"400 Bad Request","application/json",b"{\"error\":\"invalid service path\"}");return;
+        }
+        // 1.2.27 pages used the short ids "d2k" and "doq"; keep them working.
+        let id=match requested{"doq"=>"doqd",other=>other};
+        let Some(service)=discover_services().into_iter().find(|s|s.id==id) else{
+            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unknown service\"}");return;
+        };
+        if line.starts_with("GET "){
+            if verb!="logs"{
+                respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service request\"}");return;
+            }
+            let limit=query.split('&').find_map(|part|part.strip_prefix("lines="))
+                .and_then(|value|value.parse::<usize>().ok()).unwrap_or(200).clamp(1,400);
+            let body=service_logs_json(&service,limit);
+            respond(&mut c,"200 OK","application/json",body.as_bytes());return;
+        }
+        if !matches!(verb,"start"|"stop"|"restart"|"enable"|"disable"){
+            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service action\"}");return;
+        }
         if !service_actions_enabled() {
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service control disabled\"}");return;
         }
-        let target=match line {
-            "POST /api/service/d2k/start HTTP/1.1" => Some(("D2K","/opt/etc/init.d/S99d2k","start")),
-            "POST /api/service/d2k/stop HTTP/1.1" => Some(("D2K","/opt/etc/init.d/S99d2k","stop")),
-            "POST /api/service/d2k/restart HTTP/1.1" => Some(("D2K","/opt/etc/init.d/S99d2k","restart")),
-            "POST /api/service/doq/start HTTP/1.1" => Some(("DoQ","/opt/etc/init.d/S56doqd","start")),
-            "POST /api/service/doq/stop HTTP/1.1" => Some(("DoQ","/opt/etc/init.d/S56doqd","stop")),
-            "POST /api/service/doq/restart HTTP/1.1" => Some(("DoQ","/opt/etc/init.d/S56doqd","restart")),
-            _ => None,
-        };
-        let Some((name,script,action))=target else{
-            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service action\"}");return;
-        };
+        if !service_action_allowed(&service.id,verb){
+            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service is protected\"}");return;
+        }
         let header=|key:&str|->String{request.lines().find_map(|l|l.split_once(':').filter(|(k,_)|k.eq_ignore_ascii_case(key)).map(|(_,v)|v.trim().to_string())).unwrap_or_default()};
         let host=header("Host");let origin=header("Origin");
-        if host!=addr_for_host(&c) || origin!=format!("http://{host}") || header("X-Monitor-Action")!=action{
+        if host!=addr_for_host(&c) || origin!=format!("http://{host}") || header("X-Monitor-Action")!=verb{
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
         }
-        if !std::path::Path::new(script).is_file(){
+        if !std::path::Path::new(&service.script).is_file(){
             respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"service script not found\"}");return;
         }
-        // A single outstanding action prevents simultaneous network/DNS disruptions.
+        // Autostart changes are bounded filesystem or platform calls, not daemons.
+        if verb=="enable" || verb=="disable" {
+            if SERVICE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){
+                respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"another action is running\"}");return;
+            }
+            let enabled=verb=="enable";
+            let result=service_set_autostart(&service,enabled);
+            SERVICE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);
+            match result {
+                Ok(())=>{
+                    record_event(&s,format!("{}: автозапуск {}",service.name,if enabled{"включён"}else{"выключен"}));
+                    let body=format!("{{\"status\":\"ok\",\"service\":{},\"enabled\":{}}}",quoted(&service.id),enabled);
+                    respond(&mut c,"200 OK","application/json",body.as_bytes());
+                }
+                Err(err)=>{
+                    record_event(&s,format!("{}: не удалось изменить автозапуск ({})",
+                        service.name,err.chars().take(80).collect::<String>()));
+                    respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"autostart change failed\"}");
+                }
+            }
+            return;
+        }
+        // A single outstanding daemon action prevents simultaneous network/DNS
+        // disruptions.
         if SERVICE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){
             respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"another action is running\"}");return;
         }
-        // DoQ is the active resolver (LAN:5354). Never leave it off
-        // permanently through a tokenless LAN panel: schedule an independent,
-        // best-effort auto-start BEFORE invoking the stop script.
-        if name=="DoQ" && action=="stop" {
-            let watchdog=Command::new("/bin/sh")
-                .arg("-c").arg("sleep 90; /opt/etc/init.d/S56doqd start")
+        // DoQ is the active resolver (LAN:5354). Never leave it off permanently
+        // through a tokenless LAN panel: schedule an independent, best-effort
+        // auto-start BEFORE invoking the stop script. The script path is passed
+        // as a positional argument, never interpolated into shell source.
+        let watchdog=service.id=="doqd" && verb=="stop";
+        if watchdog {
+            let spawned=Command::new("/bin/sh")
+                .arg("-c").arg("sleep 90; exec \"$1\" start").arg("cudy-watchdog").arg(&service.script)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()).spawn();
-            if watchdog.is_err() {
+            if spawned.is_err() {
                 SERVICE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);
                 respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"DNS recovery watchdog could not start\"}");return;
             }
         }
-        let before_pids=service_pids(name);
+        let before_pids=service.pids.clone();
         let action_id={
             let mut st=s.lock().unwrap_or_else(|e|e.into_inner());
             let id=st.boot.elapsed().as_millis() as u64;
-            st.service_action=Some(ServiceAction{id,name:name.into(),verb:action.into(),
+            st.service_action=Some(ServiceAction{id,name:service.name.clone(),verb:verb.into(),
                 state:"running".into(),detail:"Команда отправлена".into()});id
         };
         let state=Arc::clone(&s);
+        let service_id=service.id.clone();
+        let service_name=service.name.clone();
+        let script=service.script.clone();
+        let action=verb.to_string();
         thread::spawn(move||{
             let mut timed_out=false;
             let mut exit_ok=false;
             let mut problem=String::new();
-            match Command::new(script).arg(action)
+            match Command::new(&script).arg(&action)
                 .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()).spawn(){
                 Ok(mut child)=>{
@@ -1064,29 +1183,29 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
             // Confirm state separately from init script exit code, allowing
             // a few seconds for daemons to initialize or disappear.
             let expected=action!="stop";
-            let mut after_pids=service_pids(name);
+            let mut after_pids=pids_for_service(&service_id);
             let mut running=!after_pids.is_empty();
             let mut restarted=action!="restart"||service_restarted(&before_pids,&after_pids);
             if exit_ok {
                 for _ in 0..12 {
                     if running==expected && restarted {break;}
                     thread::sleep(Duration::from_millis(400));
-                    after_pids=service_pids(name);
+                    after_pids=pids_for_service(&service_id);
                     running=!after_pids.is_empty();
                     restarted=action!="restart"||service_restarted(&before_pids,&after_pids);
                 }
             }
             let verified=exit_ok && running==expected && restarted;
             let detail=if verified{
-                format!("{name}: состояние подтверждено ({})",if running{"работает"}else{"остановлен"})
+                format!("{service_name}: состояние подтверждено ({})",if running{"работает"}else{"остановлен"})
             }else if timed_out{
-                format!("{name}: превышено 15 секунд; состояние не подтверждено")
+                format!("{service_name}: превышено 15 секунд; состояние не подтверждено")
             }else if !exit_ok {
-                format!("{name}: команда завершилась ошибкой {}",problem.chars().take(80).collect::<String>())
+                format!("{service_name}: команда завершилась ошибкой {}",problem.chars().take(80).collect::<String>())
             }else if action=="restart" && !restarted {
-                format!("{name}: перезапуск не подтверждён — PID процесса не изменился")
+                format!("{service_name}: перезапуск не подтверждён — PID процесса не изменился")
             }else{
-                format!("{name}: команда выполнена, но процесс не перешёл в ожидаемое состояние")
+                format!("{service_name}: команда выполнена, но процесс не перешёл в ожидаемое состояние")
             };
             {
                 let mut st=state.lock().unwrap_or_else(|e|e.into_inner());
@@ -1096,13 +1215,13 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
                         a.detail=detail.clone();
                     }
                 }
-                let elapsed=st.boot.elapsed().as_secs();
-                if st.events.len()>=80{st.events.pop_front();}
-                st.events.push_back((elapsed,detail));
             }
+            record_event(&state,detail);
             SERVICE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);
         });
-        respond(&mut c,"202 Accepted","application/json",if name=="DoQ" && action=="stop"{&b"{\"status\":\"started\",\"auto_restore_sec\":90}"[..]}else{&b"{\"status\":\"started\"}"[..]});return;
+        respond(&mut c,"202 Accepted","application/json",
+            if watchdog{&b"{\"status\":\"started\",\"auto_restore_sec\":90}"[..]}
+            else{&b"{\"status\":\"started\"}"[..]});return;
     }
     if line.starts_with("POST /api/update/apply HTTP/"){
         // Use the same first-party origin policy as the authorization endpoints.
@@ -1230,6 +1349,45 @@ mod tests {
         assert!(!valid_millidegrees(i64::MAX));
     }
 
+    #[test] fn protected_services_cannot_be_switched_off(){
+        for verb in ["start","stop","restart","enable","disable"]{
+            assert!(!service_action_allowed("cudy-monitor",verb),"{verb}");
+            assert!(!service_action_allowed("cudy-monitor-pro",verb),"{verb}");
+            assert!(!service_action_allowed("dropbear",verb),"{verb}");
+        }
+        assert!(!service_action_allowed("doqd","disable"));
+        assert!(service_action_allowed("doqd","start"));
+        assert!(service_action_allowed("doqd","stop"));
+        assert!(service_action_allowed("doqd","restart"));
+        assert!(service_action_allowed("lighttpd","stop"));
+        assert!(service_action_allowed("d2k","disable"));
+    }
+    #[test] fn autostart_toggles_the_executable_bit_on_entware(){
+        let dir=std::env::temp_dir().join(format!("cudy-autostart-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("S99demo");
+        fs::write(&path,"#!/bin/sh\nPROCS=demo\n").unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();
+        let service=ServiceInfo{id:"demo".into(),name:"demo".into(),desc:"demo".into(),
+            category:"extra",manager:"entware",script:path.to_string_lossy().to_string(),
+            running:false,enabled:false,daemon:true,protected:false,pids:Vec::new()};
+        assert!(service_set_autostart(&service,true).is_ok());
+        assert_ne!(fs::metadata(&path).unwrap().permissions().mode()&0o111,0);
+        assert!(service_set_autostart(&service,false).is_ok());
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode()&0o111,0);
+        let _=fs::remove_dir_all(&dir);
+    }
+    #[test] fn missing_service_log_is_reported_as_unavailable(){
+        let service=ServiceInfo{id:"nosuchservice".into(),name:"nosuchservice".into(),
+            desc:String::new(),category:"extra",manager:"entware",
+            script:"/nonexistent/S99nosuchservice".into(),
+            running:false,enabled:false,daemon:true,protected:false,pids:Vec::new()};
+        let body=service_logs_json(&service,50);
+        assert!(body.contains("\"state\":\"unavailable\""),"{body}");
+        assert!(body.contains("\"lines\":[]"),"{body}");
+        assert!(body.starts_with("{\"service\":\"nosuchservice\""));
+    }
     #[test] fn service_discovery_reads_real_init_scripts(){
         let dir=std::env::temp_dir().join(format!("cudy-services-{}",std::process::id()));
         let _=fs::remove_dir_all(&dir);
