@@ -726,7 +726,8 @@ fn discover_services()->Vec<ServiceInfo>{
 }
 fn services_json(pid_load:&HashMap<u64,f64>,boot_uptime:f64)->String{
     let services=discover_services();
-    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"services\":[",quoted(service_manager()));
+    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"service_actions_enabled\":{},\"services\":[",
+        quoted(service_manager()),service_actions_enabled());
     for (i,s) in services.iter().enumerate(){
         if i>0{o.push(',')}
         let (rss,cpu,age)=service_metrics(&s.pids,pid_load,boot_uptime);
@@ -815,6 +816,35 @@ fn service_logs_json(service:&ServiceInfo,limit:usize)->String{
     }
     o.push_str("]}");
     o
+}
+// Bulk actions never touch protected units or one-shot scripts, and the caller
+// must prove it knows how many services will be affected: the count is checked
+// against the discovered list, so a blind POST cannot stop the whole router.
+fn bulk_targets(services:&[ServiceInfo],verb:&str)->(Vec<ServiceInfo>,Vec<String>){
+    let mut affected=Vec::new();
+    let mut skipped=Vec::new();
+    for service in services{
+        let skip=service.protected||!service.daemon||!service_action_allowed(&service.id,verb)
+            ||(verb=="start"&&service.running)
+            ||(verb!="start"&&!service.running);
+        if skip{skipped.push(service.id.clone())}else{affected.push(service.clone())}
+        if affected.len()>=20{break}
+    }
+    (affected,skipped)
+}
+fn run_service_script(script:&str,verb:&str,limit:Duration)->Result<(),String>{
+    let mut child=Command::new(script).arg(verb)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?;
+    let deadline=Instant::now()+limit;
+    loop {
+        match child.try_wait(){
+            Ok(Some(status))=>return if status.success(){Ok(())}else{Err("script exited with an error".into())},
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(150)),
+            Ok(None)=>{let _=child.kill();let _=child.wait();return Err("script timed out".into())},
+            Err(err)=>{let _=child.kill();let _=child.wait();return Err(err.to_string())},
+        }
+    }
 }
 fn service_actions_enabled()->bool{
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
@@ -1065,6 +1095,83 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         return;
     }
     // Service actions are strictly allowlisted and disabled unless opted in on the router.
+    if line.starts_with("POST /api/services/bulk"){
+        let target=line.split_whitespace().nth(1).unwrap_or("");
+        let rest=target.strip_prefix("/api/services/bulk/").unwrap_or("");
+        let (path,query)=rest.split_once('?').unwrap_or((rest,""));
+        if !matches!(path,"start"|"stop"|"restart"){
+            respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported bulk action\"}");return;
+        }
+        let verb=path;
+        if !service_actions_enabled() {
+            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service control disabled\"}");return;
+        }
+        let header=|key:&str|->String{request.lines().find_map(|l|l.split_once(':').filter(|(k,_)|k.eq_ignore_ascii_case(key)).map(|(_,v)|v.trim().to_string())).unwrap_or_default()};
+        let host=header("Host");let origin=header("Origin");
+        let expected_header=format!("bulk-{verb}");
+        if host!=addr_for_host(&c) || origin!=format!("http://{host}") || header("X-Monitor-Action")!=expected_header{
+            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
+        }
+        let (affected,skipped)=bulk_targets(&discover_services(),verb);
+        if affected.is_empty(){
+            respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"no service needs this action\"}");return;
+        }
+        // The caller must know how many services it is about to touch.
+        let confirmed=query.split('&').find_map(|part|part.strip_prefix("confirm="))
+            .and_then(|value|value.parse::<usize>().ok());
+        if confirmed!=Some(affected.len()){
+            let body=format!("{{\"error\":\"confirmation count mismatch\",\"expected\":{},\"skipped\":{}}}",
+                affected.len(),skipped.len());
+            respond(&mut c,"400 Bad Request","application/json",body.as_bytes());return;
+        }
+        if SERVICE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){
+            respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"another action is running\"}");return;
+        }
+        let ids:Vec<String>=affected.iter().map(|s|s.id.clone()).collect();
+        let plan:Vec<(String,String,Vec<u32>)>=affected.iter()
+            .map(|s|(s.id.clone(),s.script.clone(),s.pids.clone())).collect();
+        let action_id={
+            let mut st=s.lock().unwrap_or_else(|e|e.into_inner());
+            let id=st.boot.elapsed().as_millis() as u64;
+            st.service_action=Some(ServiceAction{id,name:"все службы".into(),verb:verb.into(),
+                state:"running".into(),detail:"Команда отправлена".into()});id
+        };
+        let state=Arc::clone(&s);
+        let verb_owned=verb.to_string();
+        thread::spawn(move||{
+            let mut done=0usize;
+            let mut failed=0usize;
+            let mut notes:Vec<String>=Vec::new();
+            for (id,script,before) in plan{
+                let ran=run_service_script(&script,&verb_owned,Duration::from_secs(10));
+                let after=pids_for_service(&id);
+                let ok=ran.is_ok() && match verb_owned.as_str(){
+                    "stop"=>after.is_empty(),
+                    "start"=>!after.is_empty(),
+                    _=>!after.is_empty()&&service_restarted(&before,&after),
+                };
+                if ok{done+=1}else{failed+=1;notes.push(id)}
+            }
+            let detail=format!("все службы: {verb_owned} — выполнено {done}, ошибок {failed}{}",
+                if notes.is_empty(){String::new()}else{format!(" ({})",notes.join(", "))});
+            {
+                let mut st=state.lock().unwrap_or_else(|e|e.into_inner());
+                if let Some(a)=st.service_action.as_mut(){
+                    if a.id==action_id {
+                        a.state=if failed==0{"verified"}else{"failed"}.into();
+                        a.detail=detail.clone();
+                    }
+                }
+            }
+            record_event(&state,detail);
+            SERVICE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);
+        });
+        let body=format!("{{\"status\":\"started\",\"verb\":{},\"services\":[{}],\"skipped\":[{}]}}",
+            quoted(verb),
+            ids.iter().map(|id|quoted(id)).collect::<Vec<_>>().join(","),
+            skipped.iter().map(|id|quoted(id)).collect::<Vec<_>>().join(","));
+        respond(&mut c,"202 Accepted","application/json",body.as_bytes());return;
+    }
     if line.starts_with("POST /api/service/") || line.starts_with("GET /api/service/"){
         let target=line.split_whitespace().nth(1).unwrap_or("");
         let Some(rest)=target.strip_prefix("/api/service/") else{
@@ -1359,6 +1466,50 @@ mod tests {
         assert!(!valid_millidegrees(i64::MAX));
     }
 
+    #[test] fn bulk_actions_skip_protected_and_oneshot(){
+        let make=|id:&str,running:bool,daemon:bool,protected:bool|ServiceInfo{
+            id:id.into(),name:id.into(),desc:String::new(),category:"extra",manager:"entware",
+            script:format!("/tmp/{id}"),running,enabled:true,daemon,protected,
+            pids:if running{vec![1]}else{Vec::new()}};
+        let services=vec![
+            make("dropbear",true,true,true),
+            make("doqd",true,true,true),
+            make("cudy-monitor",true,true,true),
+            make("kmod_config",false,false,false),
+            make("d2k",true,true,false),
+            make("lighttpd",false,true,false),
+        ];
+        let (stop,skipped)=bulk_targets(&services,"stop");
+        assert_eq!(stop.iter().map(|s|s.id.as_str()).collect::<Vec<_>>(),vec!["d2k"]);
+        for name in ["dropbear","doqd","cudy-monitor","kmod_config","lighttpd"]{
+            assert!(skipped.contains(&name.to_string()),"{name} must be skipped");
+        }
+        let (start,_)=bulk_targets(&services,"start");
+        assert_eq!(start.iter().map(|s|s.id.as_str()).collect::<Vec<_>>(),vec!["lighttpd"]);
+        let (restart,_)=bulk_targets(&services,"restart");
+        assert_eq!(restart.iter().map(|s|s.id.as_str()).collect::<Vec<_>>(),vec!["d2k"]);
+    }
+    #[test] fn bulk_actions_are_capped(){
+        let services:Vec<ServiceInfo>=(0..25).map(|i|ServiceInfo{
+            id:format!("svc{i}"),name:format!("svc{i}"),desc:String::new(),category:"extra",
+            manager:"entware",script:format!("/tmp/svc{i}"),running:true,enabled:true,
+            daemon:true,protected:false,pids:vec![i as u32+1]}).collect();
+        let (affected,_)=bulk_targets(&services,"stop");
+        assert_eq!(affected.len(),20,"a bulk action must stay bounded");
+    }
+    #[test] fn bulk_script_runner_reports_failures_and_timeouts(){
+        let dir=std::env::temp_dir().join(format!("cudy-bulk-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ok=dir.join("ok.sh");fs::write(&ok,"#!/bin/sh\nexit 0\n").unwrap();
+        let bad=dir.join("bad.sh");fs::write(&bad,"#!/bin/sh\nexit 3\n").unwrap();
+        let slow=dir.join("slow.sh");fs::write(&slow,"#!/bin/sh\nsleep 5\n").unwrap();
+        for path in [&ok,&bad,&slow]{fs::set_permissions(path,fs::Permissions::from_mode(0o755)).unwrap();}
+        assert!(run_service_script(ok.to_str().unwrap(),"start",Duration::from_secs(2)).is_ok());
+        assert!(run_service_script(bad.to_str().unwrap(),"start",Duration::from_secs(2)).is_err());
+        assert!(run_service_script(slow.to_str().unwrap(),"start",Duration::from_millis(300)).is_err());
+        let _=fs::remove_dir_all(&dir);
+    }
     #[test] fn protected_services_cannot_be_switched_off(){
         for verb in ["start","stop","restart","enable","disable"]{
             assert!(!service_action_allowed("cudy-monitor",verb),"{verb}");

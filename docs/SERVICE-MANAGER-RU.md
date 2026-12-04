@@ -72,7 +72,7 @@
 | Запуск / остановка / перезапуск | `POST /api/service/<id>/<verb>` | same-origin + `X-Monitor-Action: <verb>` |
 | Автозапуск вкл/выкл | `POST /api/service/<id>/enable` / `disable` | то же |
 | Логи службы | `GET /api/service/<id>/logs?lines=200` | только чтение |
-| Массовые операции | `POST /api/services/bulk` | `X-Monitor-Action: bulk-<verb>` + явное поле `confirm` |
+| Массовые операции | `POST /api/services/bulk/<start\|stop\|restart>?confirm=N` | `X-Monitor-Action: bulk-<verb>` + точное число затронутых служб |
 | Установка пакетов | `POST /api/packages/<verb>` | отдельный выключатель, см. ниже |
 
 - Одна операция за раз (`SERVICE_BUSY`), чтобы не рвать сеть и DNS одновременно.
