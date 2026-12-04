@@ -1,38 +1,40 @@
 # Cudy Monitor Pro — Release notes
 
-## Unreleased — bulk service actions
+## 1.2.28 — Диспетчер служб
+
+### Массовые действия
 - Add `POST /api/services/bulk/{start,stop,restart}?confirm=N`: start, stop or restart every eligible service in one confirmed operation.
 - Protected units, one-shot scripts and services already in the target state are skipped and reported, never silently ignored.
 - The count in `confirm` must match the number of affected services, so a blind request cannot stop the router; the batch is capped at 20 services with a 10 s limit each.
 - The services page gains three bulk buttons with a confirmation dialog that lists what will change and what will be skipped.
 - `GET /api/services` now reports `service_actions_enabled`, so the page draws the correct controls on its first render instead of waiting for a status poll.
 
-## Unreleased — services page
+### Страница «Службы»
 - The services page is now a real service manager: a table built from `GET /api/services` with state, PID, uptime, autostart and per-row actions.
 - Category chips with counters, a name filter, a refresh button and a per-service log panel.
 - Actions cover start, stop, restart and autostart for every discovered service; protected services show a badge and keep only the log button.
 - Status polls update the header chips only, so the table the user is looking at is never rebuilt every two seconds.
 - The process table gained a caption and column scopes for assistive technology.
 
-## Unreleased — service control for every discovered service
+### Управление любой обнаруженной службой
 - `POST /api/service/<id>/{start,stop,restart}` now works for any discovered service, not only D2K and DoQ; the old `d2k`/`doq` ids keep working.
 - Add `POST /api/service/<id>/{enable,disable}`: procd `enable/disable` on native OpenWrt, the executable bit on Entware. Vendor script contents are never edited.
 - Add `GET /api/service/<id>/logs?lines=N`: `/opt/var/log/<service>.log` on Entware, `logread -e <service>` on OpenWrt, with the existing redaction; empty and unavailable states are distinct.
 - Safety unchanged: one action at a time, same-origin plus `X-Monitor-Action`, 15 s timeout with kill, DoQ keeps its 90 s auto-restore watchdog (script path passed as a positional argument, never interpolated into shell source).
 - The monitor itself and SSH can never be stopped, restarted or disabled from the panel; DoQ cannot have autostart disabled. Bulk actions will skip all protected services.
 
-## Unreleased — service discovery from the platform itself
+### Обнаружение служб платформы
 - Add `GET /api/services`: the list is read from the platform's own init scripts (`/opt/etc/init.d` for Entware, `/etc/init.d` plus `/etc/rc.d` for native OpenWrt) instead of the hardcoded three names.
 - Report per service: id, name, description, category, manager, running, state (`running`/`stopped`/`failed`/`oneshot`), autostart, protected flag, PID, process count, RAM, CPU and uptime.
 - Read `PROCS`/`DESC`/`ENABLED` from the script header without executing it; a script without `PROCS` is reported as a one-shot task, not as a failed service.
 - Mark the monitor itself, SSH access and the DNS resolver as protected so later bulk actions skip them.
 
-## Unreleased — approved mockups and the final scope
+### Утверждённые макеты и финальный объём
 - Pin the approved dashboard and service-manager mockups in `docs/references/approved-ui/` with a SHA-256 manifest.
 - Allow binary files in the public-content guard only from that directory and only when they match the manifest.
 - Record the ten mandatory final-version requirements and the service-manager design (platform manager, categories, bulk actions, package updates).
 
-## Unreleased — one controlled release publisher
+### Единый издатель релизов
 - Add `.github/workflows/release-publish.yml`: manual channel choice (`testing` by default, or `stable`).
 - Refuse to publish outside `main`, off a stale commit, without green exact-head CI, without reviewed release notes, or over an existing tag or release.
 - Take assets only from the successful builds of the same commit; validate names, size, ELF architecture and SHA-256.
