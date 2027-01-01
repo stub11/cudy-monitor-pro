@@ -126,22 +126,24 @@ jobs:
           cmp packaging/openwrt/Makefile "$sdk/package/cudy-monitor-pro/Makefile"
           (
             cd "$sdk"
+            # OpenWrt include/toplevel.mk derives host staging from STAGING_DIR.
+            # Cross-compiler's exported root is not the package SDK target staging.
+            unset STAGING_DIR CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+            test -d "$sdk/staging_dir/host"
             umask 022 # Native SDK generated metadata must retain standard file modes.
             printf '\nCONFIG_PACKAGE_cudy-monitor-pro=y\n' >> .config
             make defconfig
             grep -Fx "CONFIG_TARGET_ARCH_PACKAGES=\"$arch\"" .config
             grep -Fx 'CONFIG_PACKAGE_cudy-monitor-pro=y' .config
             make package/cudy-monitor-pro/compile V=s -j2
+            test -d "$sdk/staging_dir/target-${arch}_musl"
           )
           name=cudy-monitor-pro-1.3.0-r1.apk
           mapfile -t packages < <(find "$sdk/bin/packages" -type f -name "$name")
           test "${#packages[@]}" = 1
           case "${packages[0]}" in "$sdk/bin/packages/$arch/"*/"$name") ;; *) echo 'Wrong package output architecture path'; exit 1;; esac
-          mapfile -t staged < <(find "$sdk/build_dir" -type f -path "*/ipkg-$arch/cudy-monitor-pro/usr/bin/cudy-monitor-pro")
-          test "${#staged[@]}" = 1
-          sdk_binary="${staged[0]}"
-          sha256sum "$sdk_binary"
-          if cmp -s "$binary" "$sdk_binary"; then echo "SDK staging ELF matches exact Rust build"; else echo "SDK official package strip changed ELF bytes; executable segment equivalence and full post-extract QA mandatory"; fi
+          # OpenWrt SDK package.mk autoremove deletes ipkg-* after native mkpkg.
+          # Compare the extracted signed ELF against original validated loaded bytes below.
           apk="$sdk/staging_dir/host/bin/apk"
           test -x "$apk"
           "$apk" --version | tee "$qa/apk-version.txt"
@@ -180,7 +182,7 @@ jobs:
           cat "$qa/metadata.json"
           # Native extract only, not apk add or scriptlet execution.
           timeout 30 "${strict[@]}" extract --destination "$qa/extracted" --no-chown "$qa/$name"
-          python3 - "$qa/metadata.json" "$qa/extracted" "$sdk_binary" <<'PY'
+          python3 - "$qa/metadata.json" "$qa/extracted" "$binary" <<'PY'
           from pathlib import Path
           import hashlib,json,stat,sys
           metadata=json.loads(Path(sys.argv[1]).read_text())
@@ -204,19 +206,29 @@ jobs:
               assert stat.S_IMODE(f.stat().st_mode)==(0o644 if name==filelist else 0o755)
               sha=hashlib.sha256(f.read_bytes()).hexdigest()
               assert sha==metadata["owned_file_sha256"][name], name
-              if name in source: assert f.read_bytes()==source[name].read_bytes(), f"SDK package bytes differ from staged source: {name}"
+              if name in source and name!="usr/bin/cudy-monitor-pro": assert f.read_bytes()==source[name].read_bytes(), f"SDK package script differs from source: {name}"
+              if name=="usr/bin/cudy-monitor-pro":
+                  print("Packaged ELF byte match" if f.read_bytes()==source[name].read_bytes() else "SDK stripped ELF differs bytewise; strict loaded segment equivalence mandatory")
               print(f"extracted {name} sha256={sha}")
           assert (root/filelist).read_text().splitlines()==sorted("/"+p for p in source)
           assert set(metadata["scriptlet_sha256"])=={"post-install","post-upgrade","pre-deinstall"}
           assert metadata["install_authorized"] is False
           print("Six native owned files and modes, four shipped shell files, three hook syntax/guards and metadata hashes PASS")
           PY
+          # Actual SDK log uses verified SDK sstrip -z and auto-removes staging.
+          # Reproduce that exact transformation on a private copy, then require
+          # byte-identical extraction plus original loaded-memory equivalence.
+          test -x "$sdk/staging_dir/host/bin/sstrip"
+          cp "$binary" "$qa/expected-stripped-elf"
+          "$sdk/staging_dir/host/bin/sstrip" -z "$qa/expected-stripped-elf"
+          cmp "$qa/expected-stripped-elf" "$qa/extracted/usr/bin/cudy-monitor-pro"
+          echo 'Extracted ELF matches independent exact official SDK strip transformation'
           python3 - "$binary" "$qa/extracted/usr/bin/cudy-monitor-pro" "$arch" <<'PY'
-          import hashlib,re,subprocess,sys
+          import hashlib,re,struct,subprocess,sys
           from pathlib import Path
           arch=sys.argv[3]
-          loaded=[]
-          for path in sys.argv[1:3]:
+          loaded=[]; program=[]
+          for index,path in enumerate(sys.argv[1:3]):
               header=subprocess.check_output(["readelf","-hW",path],text=True)
               ph=subprocess.check_output(["readelf","-lW",path],text=True)
               dyn=subprocess.check_output(["readelf","-dW",path],text=True)
@@ -230,15 +242,45 @@ jobs:
               if arch=="mipsel_24kc":
                   assert re.search(r"Flags:.*o32.*mips32r2",header,re.I)
                   attrs=subprocess.check_output(["readelf","-AW",path],text=True)
-                  print(attrs);assert re.search(r"FP ABI:\s*Soft float",attrs,re.I)
+                  print(attrs)
+                  if index==0 or "FP ABI:" in attrs:
+                      assert re.search(r"FP ABI:\s*Soft float",attrs,re.I)
+                  else:
+                      print("SDK stripped section table: verify mandatory raw PT_MIPS_ABIFLAGS below")
               entry=int(re.search(r"Entry point address:\s*(0x[0-9a-fA-F]+)",header).group(1),16)
               segs=[]; stacks=[]; relro=[]; maps=[]
-              data=bytearray(Path(path).read_bytes())
+              raw=Path(path).read_bytes()
+              data=bytearray(raw)
               # SDK strip may adjust only ELF section-table coordinates; preserve
               # all mapped bytes and program headers outside those fields.
               assert data[:4]==b"\x7fELF"
               fields=((40,48),(58,64)) if data[4]==2 else ((32,36),(46,52))
               for start,end in fields: data[start:end]=b"\0"*(end-start)
+              # Parse the actual program headers. sstrip -z may remove only
+              # trailing file zeroes; preserve virtual memory content exactly.
+              is64=data[4]==2
+              phoff=struct.unpack_from("<Q" if is64 else "<I",raw,32 if is64 else 28)[0]
+              phsize,phnum=struct.unpack_from("<HH",raw,54 if is64 else 42)
+              assert phsize==(56 if is64 else 32) and 0<phnum<128
+              assert phoff+phsize*phnum<=len(raw)
+              headers=[]; abi=[]
+              for n in range(phnum):
+                  at=phoff+n*phsize
+                  if is64:
+                      kind,flags,off,va,pa,fs,ms,al=struct.unpack_from("<IIQQQQQQ",raw,at)
+                      fs_at,fs_len=at+32,8
+                  else:
+                      kind,off,va,pa,fs,ms,flags,al=struct.unpack_from("<IIIIIIII",raw,at)
+                      fs_at,fs_len=at+16,4
+                  assert off+fs<=len(raw) or fs==0
+                  headers.append((kind,flags,off,va,pa,fs,ms,al))
+                  if kind==0x70000003:
+                      if arch=="mipsel_24kc":
+                          assert fs==24 and struct.unpack_from("<H6B",raw,off)==(0,32,2,1,0,0,3)
+                          abi.append(raw[off:off+fs])
+                  data[fs_at:fs_at+fs_len]=b"\0"*fs_len
+              if arch=="mipsel_24kc": assert len(abi)==1
+              program.append((headers,abi,raw))
               for line in ph.splitlines():
                   p=line.split()
                   if len(p)<8 or not p[1].startswith("0x"): continue
@@ -249,7 +291,9 @@ jobs:
                   if kind=="LOAD" and mem:
                       assert not {"W","E"}<=flags and fs<=mem and off+fs<=len(data)
                       segs.append((va,va+mem,flags,align))
-                      maps.append((off,va,fs,mem,sorted(flags),align,hashlib.sha256(data[off:off+fs]).hexdigest()))
+                      assert mem<=16*1024*1024
+                      memory=data[off:off+fs]+b"\0"*(mem-fs)
+                      maps.append((off,va,mem,sorted(flags),align,hashlib.sha256(memory).hexdigest()))
                   if kind=="GNU_STACK": stacks.append(flags)
                   if kind=="GNU_RELRO": relro.append((va,mem))
               assert len(stacks)==1 and "E" not in stacks[0],stacks
@@ -262,8 +306,15 @@ jobs:
                           assert not (max(lo,lj)<min(hi,hj) and {"W","E"}<=f|g),f"conflicting W+X page permissions at {page}"
               loaded.append((entry,maps,stacks,relro))
               print(f"ELF segment hardening PASS: RELRO={relro}; relocation evidence logged above; no dynamic dependency or W+X pages")
-          assert loaded[0]==loaded[1], "SDK package changed mapped bytes, entry or segment properties"
-          print("Pre/post package mapped ELF contents equivalent (only section-table coordinates normalized)")
+          old,oldabi,oldraw=program[0]
+          new,newabi,newraw=program[1]
+          assert len(old)==len(new) and oldabi==newabi
+          for a,b in zip(old,new):
+              assert a[:5]==b[:5] and a[6:]==b[6:], "SDK changed program header aside from file size"
+              assert b[5]<=a[5], "SDK increased segment file size"
+              assert not any(oldraw[a[2]+b[5]:a[2]+a[5]]), "SDK discarded non-zero segment bytes"
+          assert loaded[0]==loaded[1], "SDK package changed mapped memory, entry or segment properties"
+          print("Pre/post ELF loaded-memory contents equivalent; only section-table coordinates and proven zero-tail file sizes normalized")
           PY
           extracted="$qa/extracted/usr/bin/cudy-monitor-pro"
           ulimit -c 0
@@ -493,22 +544,24 @@ jobs:
           cmp packaging/openwrt/Makefile "$sdk/package/cudy-monitor-pro/Makefile"
           (
             cd "$sdk"
+            # OpenWrt include/toplevel.mk derives host staging from STAGING_DIR.
+            # Cross-compiler's exported root is not the package SDK target staging.
+            unset STAGING_DIR CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+            test -d "$sdk/staging_dir/host"
             umask 022 # Native SDK generated metadata must retain standard file modes.
             printf '\nCONFIG_PACKAGE_cudy-monitor-pro=y\n' >> .config
             make defconfig
             grep -Fx "CONFIG_TARGET_ARCH_PACKAGES=\"$arch\"" .config
             grep -Fx 'CONFIG_PACKAGE_cudy-monitor-pro=y' .config
             make package/cudy-monitor-pro/compile V=s -j2
+            test -d "$sdk/staging_dir/target-${arch}_musl"
           )
           name=cudy-monitor-pro-1.3.0-r1.apk
           mapfile -t packages < <(find "$sdk/bin/packages" -type f -name "$name")
           test "${#packages[@]}" = 1
           case "${packages[0]}" in "$sdk/bin/packages/$arch/"*/"$name") ;; *) echo 'Wrong package output architecture path'; exit 1;; esac
-          mapfile -t staged < <(find "$sdk/build_dir" -type f -path "*/ipkg-$arch/cudy-monitor-pro/usr/bin/cudy-monitor-pro")
-          test "${#staged[@]}" = 1
-          sdk_binary="${staged[0]}"
-          sha256sum "$sdk_binary"
-          if cmp -s "$binary" "$sdk_binary"; then echo "SDK staging ELF matches exact Rust build"; else echo "SDK official package strip changed ELF bytes; executable segment equivalence and full post-extract QA mandatory"; fi
+          # OpenWrt SDK package.mk autoremove deletes ipkg-* after native mkpkg.
+          # Compare the extracted signed ELF against original validated loaded bytes below.
           apk="$sdk/staging_dir/host/bin/apk"
           test -x "$apk"
           "$apk" --version | tee "$qa/apk-version.txt"
@@ -547,7 +600,7 @@ jobs:
           cat "$qa/metadata.json"
           # Native extract only, not apk add or scriptlet execution.
           timeout 30 "${strict[@]}" extract --destination "$qa/extracted" --no-chown "$qa/$name"
-          python3 - "$qa/metadata.json" "$qa/extracted" "$sdk_binary" <<'PY'
+          python3 - "$qa/metadata.json" "$qa/extracted" "$binary" <<'PY'
           from pathlib import Path
           import hashlib,json,stat,sys
           metadata=json.loads(Path(sys.argv[1]).read_text())
@@ -571,19 +624,29 @@ jobs:
               assert stat.S_IMODE(f.stat().st_mode)==(0o644 if name==filelist else 0o755)
               sha=hashlib.sha256(f.read_bytes()).hexdigest()
               assert sha==metadata["owned_file_sha256"][name], name
-              if name in source: assert f.read_bytes()==source[name].read_bytes(), f"SDK package bytes differ from staged source: {name}"
+              if name in source and name!="usr/bin/cudy-monitor-pro": assert f.read_bytes()==source[name].read_bytes(), f"SDK package script differs from source: {name}"
+              if name=="usr/bin/cudy-monitor-pro":
+                  print("Packaged ELF byte match" if f.read_bytes()==source[name].read_bytes() else "SDK stripped ELF differs bytewise; strict loaded segment equivalence mandatory")
               print(f"extracted {name} sha256={sha}")
           assert (root/filelist).read_text().splitlines()==sorted("/"+p for p in source)
           assert set(metadata["scriptlet_sha256"])=={"post-install","post-upgrade","pre-deinstall"}
           assert metadata["install_authorized"] is False
           print("Six native owned files and modes, four shipped shell files, three hook syntax/guards and metadata hashes PASS")
           PY
+          # Actual SDK log uses verified SDK sstrip -z and auto-removes staging.
+          # Reproduce that exact transformation on a private copy, then require
+          # byte-identical extraction plus original loaded-memory equivalence.
+          test -x "$sdk/staging_dir/host/bin/sstrip"
+          cp "$binary" "$qa/expected-stripped-elf"
+          "$sdk/staging_dir/host/bin/sstrip" -z "$qa/expected-stripped-elf"
+          cmp "$qa/expected-stripped-elf" "$qa/extracted/usr/bin/cudy-monitor-pro"
+          echo 'Extracted ELF matches independent exact official SDK strip transformation'
           python3 - "$binary" "$qa/extracted/usr/bin/cudy-monitor-pro" "$arch" <<'PY'
-          import hashlib,re,subprocess,sys
+          import hashlib,re,struct,subprocess,sys
           from pathlib import Path
           arch=sys.argv[3]
-          loaded=[]
-          for path in sys.argv[1:3]:
+          loaded=[]; program=[]
+          for index,path in enumerate(sys.argv[1:3]):
               header=subprocess.check_output(["readelf","-hW",path],text=True)
               ph=subprocess.check_output(["readelf","-lW",path],text=True)
               dyn=subprocess.check_output(["readelf","-dW",path],text=True)
@@ -597,15 +660,45 @@ jobs:
               if arch=="mipsel_24kc":
                   assert re.search(r"Flags:.*o32.*mips32r2",header,re.I)
                   attrs=subprocess.check_output(["readelf","-AW",path],text=True)
-                  print(attrs);assert re.search(r"FP ABI:\s*Soft float",attrs,re.I)
+                  print(attrs)
+                  if index==0 or "FP ABI:" in attrs:
+                      assert re.search(r"FP ABI:\s*Soft float",attrs,re.I)
+                  else:
+                      print("SDK stripped section table: verify mandatory raw PT_MIPS_ABIFLAGS below")
               entry=int(re.search(r"Entry point address:\s*(0x[0-9a-fA-F]+)",header).group(1),16)
               segs=[]; stacks=[]; relro=[]; maps=[]
-              data=bytearray(Path(path).read_bytes())
+              raw=Path(path).read_bytes()
+              data=bytearray(raw)
               # SDK strip may adjust only ELF section-table coordinates; preserve
               # all mapped bytes and program headers outside those fields.
               assert data[:4]==b"\x7fELF"
               fields=((40,48),(58,64)) if data[4]==2 else ((32,36),(46,52))
               for start,end in fields: data[start:end]=b"\0"*(end-start)
+              # Parse the actual program headers. sstrip -z may remove only
+              # trailing file zeroes; preserve virtual memory content exactly.
+              is64=data[4]==2
+              phoff=struct.unpack_from("<Q" if is64 else "<I",raw,32 if is64 else 28)[0]
+              phsize,phnum=struct.unpack_from("<HH",raw,54 if is64 else 42)
+              assert phsize==(56 if is64 else 32) and 0<phnum<128
+              assert phoff+phsize*phnum<=len(raw)
+              headers=[]; abi=[]
+              for n in range(phnum):
+                  at=phoff+n*phsize
+                  if is64:
+                      kind,flags,off,va,pa,fs,ms,al=struct.unpack_from("<IIQQQQQQ",raw,at)
+                      fs_at,fs_len=at+32,8
+                  else:
+                      kind,off,va,pa,fs,ms,flags,al=struct.unpack_from("<IIIIIIII",raw,at)
+                      fs_at,fs_len=at+16,4
+                  assert off+fs<=len(raw) or fs==0
+                  headers.append((kind,flags,off,va,pa,fs,ms,al))
+                  if kind==0x70000003:
+                      if arch=="mipsel_24kc":
+                          assert fs==24 and struct.unpack_from("<H6B",raw,off)==(0,32,2,1,0,0,3)
+                          abi.append(raw[off:off+fs])
+                  data[fs_at:fs_at+fs_len]=b"\0"*fs_len
+              if arch=="mipsel_24kc": assert len(abi)==1
+              program.append((headers,abi,raw))
               for line in ph.splitlines():
                   p=line.split()
                   if len(p)<8 or not p[1].startswith("0x"): continue
@@ -616,7 +709,9 @@ jobs:
                   if kind=="LOAD" and mem:
                       assert not {"W","E"}<=flags and fs<=mem and off+fs<=len(data)
                       segs.append((va,va+mem,flags,align))
-                      maps.append((off,va,fs,mem,sorted(flags),align,hashlib.sha256(data[off:off+fs]).hexdigest()))
+                      assert mem<=16*1024*1024
+                      memory=data[off:off+fs]+b"\0"*(mem-fs)
+                      maps.append((off,va,mem,sorted(flags),align,hashlib.sha256(memory).hexdigest()))
                   if kind=="GNU_STACK": stacks.append(flags)
                   if kind=="GNU_RELRO": relro.append((va,mem))
               assert len(stacks)==1 and "E" not in stacks[0],stacks
@@ -629,8 +724,15 @@ jobs:
                           assert not (max(lo,lj)<min(hi,hj) and {"W","E"}<=f|g),f"conflicting W+X page permissions at {page}"
               loaded.append((entry,maps,stacks,relro))
               print(f"ELF segment hardening PASS: RELRO={relro}; relocation evidence logged above; no dynamic dependency or W+X pages")
-          assert loaded[0]==loaded[1], "SDK package changed mapped bytes, entry or segment properties"
-          print("Pre/post package mapped ELF contents equivalent (only section-table coordinates normalized)")
+          old,oldabi,oldraw=program[0]
+          new,newabi,newraw=program[1]
+          assert len(old)==len(new) and oldabi==newabi
+          for a,b in zip(old,new):
+              assert a[:5]==b[:5] and a[6:]==b[6:], "SDK changed program header aside from file size"
+              assert b[5]<=a[5], "SDK increased segment file size"
+              assert not any(oldraw[a[2]+b[5]:a[2]+a[5]]), "SDK discarded non-zero segment bytes"
+          assert loaded[0]==loaded[1], "SDK package changed mapped memory, entry or segment properties"
+          print("Pre/post ELF loaded-memory contents equivalent; only section-table coordinates and proven zero-tail file sizes normalized")
           PY
           extracted="$qa/extracted/usr/bin/cudy-monitor-pro"
           ulimit -c 0
