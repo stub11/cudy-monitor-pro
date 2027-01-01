@@ -1,24 +1,24 @@
-name: Monitor Pro exact-source QA (no release)
+name: Monitor Pro exact-source ARM64 cross QA (no release)
 on:
   push:
     branches: ['qa/monitor-pro-20270101']
 permissions:
   contents: read
 concurrency:
-  group: monitor-pro-exact-source-qa-20270101
+  group: monitor-pro-exact-source-cross-qa-20270101
   cancel-in-progress: true
 jobs:
-  exact-source:
+  arm64-cross:
     if: github.repository == 'stub11/cudy-monitor-pro' && github.ref == 'refs/heads/qa/monitor-pro-20270101' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       CARGO_NET_RETRY: '2'
       CARGO_HTTP_TIMEOUT: '40'
       CARGO_BUILD_JOBS: '2'
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
-      - name: Checkout exact reviewed candidate source (not control commit)
+      - name: Checkout exact tested candidate (not control commit)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: '5b231127ede5d62169b6fdad1ed2bf19d84e36c6'
@@ -31,85 +31,53 @@ jobs:
           test "$(git rev-parse HEAD)" = '5b231127ede5d62169b6fdad1ed2bf19d84e36c6'
           test "$(git rev-parse 'HEAD^{tree}')" = '45122c3db8432c79fd80cbb12200231dddb054d6'
           test -z "$(git status --porcelain)"
-          echo "Verified source tree $(git rev-parse 'HEAD^{tree}')"
           python3 scripts/public_release_guard.py
-      - name: Linux Rust unit and debug build (lock generated for this test)
+      - name: Obtain official exact Rust compiler and ARM64 musl std
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-unknown-linux-musl
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          test "$(rustc +1.100.1 --version | awk '{print $2}')" = '1.100.1'
+          test "$(cargo +1.100.1 --version | awk '{print $2}')" = '1.100.1'
+          rustup target list --installed --toolchain 1.100.1 | grep -Fx aarch64-unknown-linux-musl
+      - name: Fail closed if regenerated lock differs from successful Linux QA
         working-directory: cudy-monitor
         shell: bash
         run: |
           set -euo pipefail
-          rustc --version
-          cargo --version
-          cargo generate-lockfile
-          sha256sum Cargo.lock
-          cargo test --locked --all-targets
-          cargo build --locked
-      - name: Exact-source HTTP and embedded UI regression
+          cargo +1.100.1 generate-lockfile
+          echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
+      - name: Build ARM64 musl release validation ELF (no publication)
+        working-directory: cudy-monitor
         shell: bash
         run: |
           set -euo pipefail
-          python3 tests/identity-api.py
-          python3 tests/signed-update-api.py
-          python3 tests/diagnostics-api.py
-          python3 tests/local-policy-api.py
-          python3 tests/devices-api.py
-          python3 tests/health-api.py
-          python3 tests/telemetry-api.py
-          python3 tests/service-discovery-api.py
-          node tests/identity-ui.js
-          node tests/issue-71-version-metadata-unit.js
-          node tests/netis150-ui-check.js cudy-monitor/web/index.html
-      - name: Install pinned browser test dependencies in disposable runner
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(rustc +1.100.1 --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-static'
+          cargo +1.100.1 build --release --locked --target aarch64-unknown-linux-musl
+          echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
+      - name: Verify architecture and static ELF; hash only, no artifact
+        working-directory: cudy-monitor
         shell: bash
         run: |
           set -euo pipefail
-          node --version
-          npm --version
-          npm install --ignore-scripts --no-save --no-package-lock playwright@1.56.1
-          npx --no-install playwright install --with-deps chromium webkit
-      - name: Chromium and WebKit suite (loopback only, no published artifacts)
-        shell: bash
-        run: |
-          set -euo pipefail
-          export CUDY_MONITOR_AUTH_FILE="$RUNNER_TEMP/cudy-browser-test-auth"
-          export CUDY_MONITOR_BIND="127.0.0.1:18247"
-          export CUDY_MONITOR_NATIVE_APK=1
-          export CUDY_MONITOR_UPDATE_ACTIONS=1
-          cudy-monitor/target/debug/cudy-monitor-pro &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; rm -f "$CUDY_MONITOR_AUTH_FILE" "$CUDY_MONITOR_AUTH_FILE.enabled"' EXIT
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18247/health >/dev/null; then break; fi
-            sleep 0.25
-          done
-          curl -fsS http://127.0.0.1:18247/health
-          node tests/browser/browser-compat.js
-          node tests/browser/issue-71-version-metadata.js
-          node tests/browser/approved-ui-viewport.js
-          node tests/browser/stable-refresh.js
-          node tests/browser/header-clock.js
-          node tests/browser/redacted-export.js
-          node tests/browser/network-history-validity.js
-          node tests/browser/system-history-validity.js
-          node tests/browser/settings-sensors-sidebar.js
-          node tests/browser/service-metrics.js
-          node tests/browser/service-discovery.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c-shell.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c2-resources-alerts.js
-          node tests/browser/phase-c2-live.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c3-devices-ui.js
-          node tests/browser/phase-c3-live.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c4-local-ui.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-d-diagnostics.js
-          node tests/browser/phase-d-live.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-signed-ota-ui.js
-          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-signed-rollback-ui.js
-          node tests/browser/phase-signed-rollback-live.js
-          node tests/browser/stale-service-controls.js
-          node tests/browser/telemetry-stress.js
-          node tests/browser/unknown-wan-selection.js
-          export CUDY_SCREENSHOT_OUTPUT="$RUNNER_TEMP/cudy-ui-screenshots"
-          node tests/browser/capture-ui-screenshots.js
+          export LC_ALL=C
+          elf=target/aarch64-unknown-linux-musl/release/cudy-monitor-pro
+          test -f "$elf"
+          file "$elf" | tee /tmp/monitor-qa-elf.txt
+          grep -E 'ELF 64-bit LSB.*(ARM aarch64|ARM64|AArch64)' /tmp/monitor-qa-elf.txt
+          readelf -h "$elf"
+          readelf -h "$elf" | grep -E 'Machine:.*AArch64'
+          program_headers=$(readelf -l "$elf")
+          dynamic_section=$(readelf -d "$elf")
+          if grep -q 'INTERP' <<<"$program_headers"; then echo 'Dynamic interpreter present'; exit 1; fi
+          if grep -q '(NEEDED)' <<<"$dynamic_section"; then echo 'Dynamic dependency present'; exit 1; fi
+          sha256sum "$elf"
+          stat --printf='ARM64 validation ELF bytes=%s\n' "$elf"
+          echo 'Static ARM64 validation ELF verified; not installable/released or hardware-tested.'
       - name: Ensure tracked candidate bytes unchanged
         if: always()
         shell: bash
