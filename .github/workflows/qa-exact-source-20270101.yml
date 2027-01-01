@@ -39,26 +39,58 @@ jobs:
           grep -Fx 'commit-hash: 739adecd444342128b4ef32cbbd8352856cb1651' "$RUNNER_TEMP/rust-version"
           grep -Fx 'commit-date: 2026-11-24' "$RUNNER_TEMP/rust-version"
           rustup run nightly-2026-11-25 rustc --print target-list | grep -Fx mips-unknown-linux-musl
-      - name: Verify official OpenWrt SDK and MIPS BE 24Kc toolchain
+      - name: Verify official compact OpenWrt MIPS BE 24Kc toolchain (not SDK)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends zstd qemu-user binutils
-          sdk=openwrt-sdk-25.12.6-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-          # Prior exact job failed in transport (HTTP/2 PROTOCOL_ERROR), before SHA verification.
-          # Same official HTTPS source and pinned SHA, single bounded retry; no mirror/resume.
-          timeout 500 curl --http1.1 --proto '=https' --proto-redir '=https' --fail --location --retry 1 --retry-all-errors --retry-max-time 360 --connect-timeout 15 --max-time 240 --speed-limit 32768 --speed-time 45 --max-filesize 300000000 "https://downloads.openwrt.org/releases/25.12.6/targets/ath79/generic/$sdk" -o "$RUNNER_TEMP/$sdk"
-          echo "941c19d4787944e569bc0ca7fb4b6d0f4387ba24d188900bf0ffb6787fee31c6  $RUNNER_TEMP/$sdk" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/mips-sdk"
-          tar --zstd -xf "$RUNNER_TEMP/$sdk" -C "$RUNNER_TEMP/mips-sdk" --strip-components=1
-          mapfile -t gccs < <(find "$RUNNER_TEMP/mips-sdk/staging_dir" -path '*/toolchain-*/bin/mips-openwrt-linux-musl-gcc')
-          test "${#gccs[@]}" = 1
-          test -x "${gccs[0]}"
-          test "$("${gccs[0]}" -dumpmachine)" = mips-openwrt-linux-musl
-          test "$("${gccs[0]}" -dumpfullversion)" = 14.3.0
-          printf '%s\n' "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER=${gccs[0]}" "STAGING_DIR=$RUNNER_TEMP/mips-sdk/staging_dir" 'CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C link-self-contained=no -C target-feature=+crt-static' >> "$GITHUB_ENV"
-      - name: Build official Rust-source LLVM libunwind static archive for exact SDK ABI
+          archive=openwrt-toolchain-25.12.6-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          # Official toolchain-only archive copies the target staging toolchain;
+          # no full SDK/package tooling required for this build-only validation.
+          timeout 500 curl --http1.1 --proto '=https' --proto-redir '=https' --fail --location --retry 1 --retry-all-errors --retry-max-time 360 --connect-timeout 15 --max-time 240 --speed-limit 32768 --speed-time 45 --max-filesize 80000000 "https://downloads.openwrt.org/releases/25.12.6/targets/ath79/generic/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "8f2bbebf20dc4d297f6419291268fbc22d6df0cdc224c0e7b68b42cce37c7492  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/mips-toolchain"
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/mips-toolchain" --strip-components=1
+          root="$RUNNER_TEMP/mips-toolchain/toolchain-mips_24kc_gcc-14.3.0_musl"
+          test -d "$root/bin"
+          root="$(realpath "$root")"
+          case "$root" in "$(realpath "$RUNNER_TEMP/mips-toolchain")/"*) ;; *) echo 'Toolchain root escaped verified archive'; exit 1 ;; esac
+          grep -Fx 'REVISION:=r33311-981c978eff' "$RUNNER_TEMP/mips-toolchain/version.mk"
+          cc="$root/bin/mips-openwrt-linux-musl-gcc"
+          wrapper="$root/bin/mips-openwrt-linux-musl-wrapper.sh"
+          test -x "$cc" && test -x "$wrapper" && test -x "$cc.bin"
+          test "$(realpath "$cc")" = "$wrapper"
+          gcc_bin="$(realpath "$cc.bin")"
+          case "$gcc_bin" in "$root/bin/"*) ;; *) echo 'Compiler executable escaped verified archive'; exit 1 ;; esac
+          test -f "$gcc_bin" && test -x "$gcc_bin"
+          echo "618b17ed6e033c22948c19a566308fbe6ebcd4373796bd86e70e8547a8b5e26d  $wrapper" | sha256sum -c -
+          ar="$root/bin/mips-openwrt-linux-musl-ar"
+          test -x "$ar"
+          case "$(realpath "$ar")" in "$root/"*) ;; *) exit 1 ;; esac
+          unset STAGING_DIR
+          test "$("$cc" -dumpmachine)" = mips-openwrt-linux-musl
+          test "$("$cc" -dumpfullversion)" = 14.3.0
+          test "$(realpath "$("$cc" -print-sysroot)")" = "$root"
+          sha256sum "$cc.bin" "$ar"
+          # Verify actual bundled libc and compiler runtime/startup objects;
+          # no host library fallback, all resolved paths inside verified sysroot.
+          for object in libc.a libgcc.a crt1.o crti.o crtn.o crtbeginT.o crtend.o; do
+            path="$("$cc" -print-file-name="$object")"
+            test "${path:0:1}" = / && test -f "$path"
+            path="$(realpath "$path")"
+            case "$path" in "$root/"*) ;; *) echo "Outside verified sysroot: $object"; exit 1 ;; esac
+            sha256sum "$path"
+            LC_ALL=C readelf -h "$path" > "$RUNNER_TEMP/$object.elf"
+            count="$(grep -c 'Class:' "$RUNNER_TEMP/$object.elf")"
+            test "$count" -gt 0
+            test "$(grep -c 'Class:.*ELF32' "$RUNNER_TEMP/$object.elf")" = "$count"
+            test "$(grep -c 'Data:.*big endian' "$RUNNER_TEMP/$object.elf")" = "$count"
+            test "$(grep -c 'Machine:.*MIPS' "$RUNNER_TEMP/$object.elf")" = "$count"
+            echo "$object: $count BE MIPS ELF32 members verified"
+          done
+          printf '%s\n' "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER=$cc" 'CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C link-self-contained=no -C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - name: Build official Rust-source LLVM libunwind static archive for exact compact toolchain ABI
         shell: bash
         run: |
           set -euo pipefail
@@ -100,29 +132,29 @@ jobs:
           test "$(grep -ci 'FP ABI:.*Soft float' "$RUNNER_TEMP/unwind-elf")" = 8
           sha256sum "$libdir"/*.o "$libdir/libunwind.a"
           printf '%s\n' "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS=$CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS -L native=$libdir" >> "$GITHUB_ENV"
-      - name: Controlled SDK CRT static PIE versus non-PIE diagnostic
+      - name: Controlled compact toolchain CRT static PIE versus non-PIE diagnostic
         shell: bash
         run: |
           set -euo pipefail
           ulimit -c 0
           cc="$CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER"
           qemu-mips --version
-          printf '#include <stdio.h>\nint main(void){puts("sdk-crt-ok");return 0;}\n' > "$RUNNER_TEMP/crt-test.c"
+          printf '#include <stdio.h>\nint main(void){puts("toolchain-crt-ok");return 0;}\n' > "$RUNNER_TEMP/crt-test.c"
           common=(-EB -march=24kc -mabi=32 -msoft-float)
           # Diagnostic-only PIE control. Capture actual compiler/emulator exit status.
-          if "$cc" "${common[@]}" -static-pie -### "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-pie" 2> "$RUNNER_TEMP/crt-pie-link.txt"; then :; else echo "SDK C static-PIE linker-plan diagnostic exit=$?"; fi
+          if "$cc" "${common[@]}" -static-pie -### "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-pie" 2> "$RUNNER_TEMP/crt-pie-link.txt"; then :; else echo "Compact toolchain C static-PIE linker-plan diagnostic exit=$?"; fi
           sed -n '1,40p' "$RUNNER_TEMP/crt-pie-link.txt"
           if "$cc" "${common[@]}" -static-pie "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-pie"; then
             readelf -h -l -r "$RUNNER_TEMP/crt-pie" > "$RUNNER_TEMP/crt-pie-elf.txt"
             sed -n '1,100p' "$RUNNER_TEMP/crt-pie-elf.txt"
             if timeout 20 qemu-mips -strace -cpu 24Kc "$RUNNER_TEMP/crt-pie" > "$RUNNER_TEMP/crt-pie-out.txt" 2> "$RUNNER_TEMP/crt-pie-trace.txt"; then
-              echo 'SDK C static-PIE diagnostic completed'; cat "$RUNNER_TEMP/crt-pie-out.txt"
+              echo 'Compact toolchain C static-PIE diagnostic completed'; cat "$RUNNER_TEMP/crt-pie-out.txt"
             else
-              rc=$?; echo "SDK C static-PIE diagnostic exit=$rc"
+              rc=$?; echo "Compact toolchain C static-PIE diagnostic exit=$rc"
             fi
             sed -n '1,40p' "$RUNNER_TEMP/crt-pie-trace.txt"
           else
-            rc=$?; echo "SDK C static-PIE compile diagnostic exit=$rc"
+            rc=$?; echo "Compact toolchain C static-PIE compile diagnostic exit=$rc"
           fi
           # Non-PIE is the single separately justified diagnostic route; hard gate.
           "$cc" "${common[@]}" -static -no-pie -### "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-static" 2> "$RUNNER_TEMP/crt-static-link.txt"
@@ -139,10 +171,10 @@ jobs:
           grep -Ei 'FP ABI:.*Soft float' "$RUNNER_TEMP/crt-static-elf.txt"
           if grep -Eq 'INTERP|\(NEEDED\)' "$RUNNER_TEMP/crt-static-elf.txt"; then exit 1; fi
           if timeout 20 qemu-mips -strace -cpu 24Kc "$RUNNER_TEMP/crt-static" > "$RUNNER_TEMP/crt-static-out.txt" 2> "$RUNNER_TEMP/crt-static-trace.txt"; then :; else
-            rc=$?; echo "SDK C static non-PIE control failed exit=$rc"; sed -n '1,80p' "$RUNNER_TEMP/crt-static-trace.txt"; exit "$rc"
+            rc=$?; echo "Compact toolchain C static non-PIE control failed exit=$rc"; sed -n '1,80p' "$RUNNER_TEMP/crt-static-trace.txt"; exit "$rc"
           fi
-          test "$(cat "$RUNNER_TEMP/crt-static-out.txt")" = sdk-crt-ok
-          echo 'SDK C static non-PIE QEMU 24Kc control PASS'
+          test "$(cat "$RUNNER_TEMP/crt-static-out.txt")" = toolchain-crt-ok
+          echo 'Compact toolchain C static non-PIE QEMU 24Kc control PASS'
           # Supported Rust StaticNoPicExe route; preserve static CRT, ABI and all other gates.
           printf '%s\n' "CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS=$CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS -C relocation-model=static" >> "$GITHUB_ENV"
       - name: Fail closed if regenerated lock differs
