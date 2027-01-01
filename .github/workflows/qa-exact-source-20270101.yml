@@ -370,6 +370,9 @@ jobs:
           MAX_TOOLS=512
           MAX_SCRIPT=2048
           MAX_ELF=256*1024**2
+          FIXINC='libexec/gcc/mips-openwrt-linux-musl/14.3.0/install-tools/fixinc.sh'
+          FIXINC_BYTES=b'#! /bin/sh\nexit 0\n'
+          FIXINC_SHA='a25e77caa0e16d25d7475cf5e9a161717d26a3935f2119c99550957168a8f6a7'
           
           def need(ok,msg):
               if not ok: raise ValueError(msg)
@@ -418,10 +421,21 @@ jobs:
                       dep=contained(host/name,host)
                       closure(dep)
               closure(loader);closure(runas)
-              verified={}
+              verified={}; unknown=set()
               def candidate(p):
                   r=contained(p,root)
-                  if r in verified:return
+                  rel=str(r.relative_to(root))
+                  # GCC 14.3.0 fixincludes/mkfixinc.sh emits this exact no-op for
+                  # *-musl* targets. No generic /bin/sh script exception or alias.
+                  if rel==FIXINC:
+                      need(p==r,"unexpected alias to GCC install-only no-op")
+                      need(r.is_file() and r.stat().st_mode&0o111 and r.stat().st_size==18
+                           and r.read_bytes()==FIXINC_BYTES and sha(r)==FIXINC_SHA,
+                           "GCC musl fixinc no-op exact bytes mismatch")
+                      verified[r]="install-only-noop"
+                      print("SDK exact GCC musl install-only no-op",rel,18,FIXINC_SHA,flush=True)
+                      return
+                  if r in verified or r in unknown:return
                   need(r.is_file() and r.stat().st_mode & 0o111,'not executable tool: '+str(p.relative_to(root)))
                   with r.open('rb') as f: magic=f.read(4)
                   rel=str(r.relative_to(root))
@@ -432,14 +446,19 @@ jobs:
                           need(not names and not interp,'unwrapped dynamic host tool: '+rel)
                       closure(r);verified[r]='ELF'
                       print('SDK host ELF',rel,r.stat().st_size,sha(r),flush=True);return
-                  need(r.stat().st_size<=MAX_SCRIPT,'unexpected executable script size: '+rel)
+                  if r.stat().st_size>MAX_SCRIPT:
+                      need(r.stat().st_size<=MAX_ELF,'unexpected executable data size exceeds bound: '+rel)
+                      print('Unknown authenticated SDK executable data',rel,r.stat().st_size,sha(r),flush=True)
+                      unknown.add(r)
+                      return
                   data=r.read_bytes();want=expected(r,host)
                   if data!=want:
                       # Public authenticated SDK bytes, printable small only, no execution.
                       print('Unknown authenticated SDK launcher',rel,len(data),sha(r),flush=True)
                       if len(data)<=1024 and all(b in (9,10,13) or 32<=b<127 for b in data):
                           print(data.decode('ascii'),flush=True)
-                      raise ValueError('SDK launcher template mismatch: '+rel)
+                      unknown.add(r)
+                      return
                   raw=contained(r.with_name('.'+r.name+'.bin'),root)
                   need(raw.parent==r.parent and raw.name=='.'+r.name+'.bin','hidden ELF relationship mismatch: '+rel)
                   closure(raw);verified[r]='launcher';verified[raw]='ELF'
@@ -457,6 +476,8 @@ jobs:
                       candidate(p)
               for app in ('gcc','ld','as','ar'):
                   p=root/'bin'/(PREFIX+app);need(p.exists(),'missing required tool '+app);candidate(p)
+                  need(verified.get(p.resolve(strict=True)) in ('ELF','launcher'),'required tool not approved: '+app)
+              need(not unknown,"SDK unknown launcher(s): "+", ".join(str(r.relative_to(root)) for r in sorted(unknown)))
               for r, kind in list(verified.items()):
                   if kind=="ELF" and r.name.startswith(".") and r.name.endswith(".bin"):
                       launcher=r.with_name(r.name[1:-4])
