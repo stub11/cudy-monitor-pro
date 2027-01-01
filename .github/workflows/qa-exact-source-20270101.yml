@@ -1,17 +1,18 @@
-name: Monitor Pro exact-source ARM64 cross QA (no release)
+name: Monitor Pro exact-source MIPSEL build-only QA (no release)
 on:
   push:
     branches: ['qa/monitor-pro-20270101']
+    paths: ['.github/workflows/qa-exact-source-20270101.yml']
 permissions:
   contents: read
 concurrency:
-  group: monitor-pro-exact-source-cross-qa-20270101
+  group: monitor-pro-exact-source-mipsel-qa-20270101
   cancel-in-progress: true
 jobs:
-  arm64-cross:
+  mipsel-cross:
     if: github.repository == 'stub11/cudy-monitor-pro' && github.ref == 'refs/heads/qa/monitor-pro-20270101' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       CARGO_NET_RETRY: '2'
       CARGO_HTTP_TIMEOUT: '40'
@@ -24,7 +25,7 @@ jobs:
           ref: '5b231127ede5d62169b6fdad1ed2bf19d84e36c6'
           fetch-depth: 1
           persist-credentials: false
-      - name: Verify immutable source and public-content guard
+      - name: Verify source and official dated Rust toolchain
         shell: bash
         run: |
           set -euo pipefail
@@ -32,52 +33,65 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = '45122c3db8432c79fd80cbb12200231dddb054d6'
           test -z "$(git status --porcelain)"
           python3 scripts/public_release_guard.py
-      - name: Obtain official exact Rust compiler and ARM64 musl std
+          export RUSTUP_DIST_SERVER=https://static.rust-lang.org
+          rustup toolchain install nightly-2026-11-25 --profile minimal --component rust-src
+          rustup run nightly-2026-11-25 rustc -Vv | tee "$RUNNER_TEMP/rust-version"
+          grep -Fx 'commit-hash: 739adecd444342128b4ef32cbbd8352856cb1651' "$RUNNER_TEMP/rust-version"
+          grep -Fx 'commit-date: 2026-11-24' "$RUNNER_TEMP/rust-version"
+          rustup run nightly-2026-11-25 rustc --print target-list | grep -Fx mipsel-unknown-linux-musl
+      - name: Verify official OpenWrt SDK and MIPS24Kc toolchain
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal --target aarch64-unknown-linux-musl
-          rustc +1.100.1 --version
-          cargo +1.100.1 --version
-          test "$(rustc +1.100.1 --version | awk '{print $2}')" = '1.100.1'
-          test "$(cargo +1.100.1 --version | awk '{print $2}')" = '1.100.1'
-          rustup target list --installed --toolchain 1.100.1 | grep -Fx aarch64-unknown-linux-musl
-      - name: Fail closed if regenerated lock differs from successful Linux QA
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zstd qemu-user binutils
+          sdk=openwrt-sdk-25.12.6-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          curl --proto '=https' -fL --retry 2 --max-time 300 "https://downloads.openwrt.org/releases/25.12.6/targets/ramips/mt7621/$sdk" -o "$RUNNER_TEMP/$sdk"
+          echo "e4e3f25962ddf3ed55207fed456ecd1d6e55f3482c976b3183a640df6ef0adf0  $RUNNER_TEMP/$sdk" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/mips-sdk"
+          tar --zstd -xf "$RUNNER_TEMP/$sdk" -C "$RUNNER_TEMP/mips-sdk" --strip-components=1
+          mapfile -t gccs < <(find "$RUNNER_TEMP/mips-sdk/staging_dir" -path '*/toolchain-*/bin/mipsel-openwrt-linux-musl-gcc')
+          test "${#gccs[@]}" = 1
+          test -x "${gccs[0]}"
+          test "$("${gccs[0]}" -dumpmachine)" = mipsel-openwrt-linux-musl
+          test "$("${gccs[0]}" -dumpfullversion)" = 14.3.0
+          printf '%s\n' "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=${gccs[0]}" "STAGING_DIR=$RUNNER_TEMP/mips-sdk/staging_dir" 'CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C link-self-contained=no -C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - name: Fail closed if regenerated lock differs
         working-directory: cudy-monitor
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.100.1 generate-lockfile
+          cargo +nightly-2026-11-25 generate-lockfile
           echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
-      - name: Build ARM64 musl release validation ELF (no publication)
+      - name: Build exact MIPSEL ELF, no APK or published artifact
         working-directory: cudy-monitor
         shell: bash
         run: |
           set -euo pipefail
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(rustc +1.100.1 --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-          test -x "$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-static'
-          cargo +1.100.1 build --release --locked --target aarch64-unknown-linux-musl
+          cargo +nightly-2026-11-25 build --locked -j2 -Z build-std=std,panic_abort --release --target mipsel-unknown-linux-musl
           echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
-      - name: Verify architecture and static ELF; hash only, no artifact
+      - name: Verify ELF32 O32 soft float and QEMU 24Kc smoke
         working-directory: cudy-monitor
         shell: bash
         run: |
           set -euo pipefail
           export LC_ALL=C
-          elf=target/aarch64-unknown-linux-musl/release/cudy-monitor-pro
-          test -f "$elf"
-          file "$elf" | tee /tmp/monitor-qa-elf.txt
-          grep -E 'ELF 64-bit LSB.*(ARM aarch64|ARM64|AArch64)' /tmp/monitor-qa-elf.txt
-          readelf -h "$elf"
-          readelf -h "$elf" | grep -E 'Machine:.*AArch64'
-          program_headers=$(readelf -l "$elf")
-          dynamic_section=$(readelf -d "$elf")
-          if grep -q 'INTERP' <<<"$program_headers"; then echo 'Dynamic interpreter present'; exit 1; fi
-          if grep -q '(NEEDED)' <<<"$dynamic_section"; then echo 'Dynamic dependency present'; exit 1; fi
-          sha256sum "$elf"
-          stat --printf='ARM64 validation ELF bytes=%s\n' "$elf"
-          echo 'Static ARM64 validation ELF verified; not installable/released or hardware-tested.'
+          binary=target/mipsel-unknown-linux-musl/release/cudy-monitor-pro
+          file "$binary" | grep -Ei 'ELF 32-bit LSB.*MIPS.*statically linked'
+          readelf -h -A -l -d "$binary" > "$RUNNER_TEMP/elf-mips"
+          cat "$RUNNER_TEMP/elf-mips"
+          grep -E 'Class:.*ELF32' "$RUNNER_TEMP/elf-mips"
+          grep -E 'Data:.*little endian' "$RUNNER_TEMP/elf-mips"
+          grep -E 'Machine:.*MIPS' "$RUNNER_TEMP/elf-mips"
+          grep -Ei 'Flags:.*o32.*mips32r2' "$RUNNER_TEMP/elf-mips"
+          grep -Ei 'FP ABI:.*Soft float' "$RUNNER_TEMP/elf-mips"
+          if grep -Eq 'INTERP|\(NEEDED\)' "$RUNNER_TEMP/elf-mips"; then echo 'Dynamic runtime dependency forbidden'; exit 1; fi
+          test "$(timeout 20 qemu-mipsel -cpu 24Kc "$binary" --version)" = 'cudy-monitor-pro 1.3.0'
+          timeout 20 qemu-mipsel -cpu 24Kc "$binary" --sensor-probe > "$RUNNER_TEMP/sensor-probe.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$RUNNER_TEMP/sensor-probe.json"
+          sha256sum "$binary"
+          stat --printf='MIPSEL validation ELF bytes=%s\n' "$binary"
+          echo 'MIPSEL ELF and QEMU 24Kc smoke PASS (no physical router)'
       - name: Ensure tracked candidate bytes unchanged
         if: always()
         shell: bash
