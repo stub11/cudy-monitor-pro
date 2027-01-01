@@ -373,6 +373,15 @@ jobs:
           FIXINC='libexec/gcc/mips-openwrt-linux-musl/14.3.0/install-tools/fixinc.sh'
           FIXINC_BYTES=b'#! /bin/sh\nexit 0\n'
           FIXINC_SHA='a25e77caa0e16d25d7475cf5e9a161717d26a3935f2119c99550957168a8f6a7'
+          GCC_LIBEXEC='libexec/gcc/mips-openwrt-linux-musl/14.3.0/'
+          # Exact upstream GCC install-only templates independently rendered/matched,
+          # and authenticated libtool archive metadata: preserve bytes, remove exec mode.
+          QUARANTINE={
+           GCC_LIBEXEC+'install-tools/mkheaders':(3805,'acc12e2bf440d715a0444eb648b212bed5416ac70712063ce10220eaf6165f78','install'),
+           GCC_LIBEXEC+'install-tools/mkinstalldirs':(3538,'3caa88030df8fd0c2585645112ff5e44b8a3c327f6326177e907c1ee14aaaba4','install'),
+           GCC_LIBEXEC+'liblto_plugin.la':(1069,'307ecbe490283ae1db62e34ad779a8782df6cd0da8c33619c9c879c6c7ede741','libtool'),
+          }
+          LTO_DSO=GCC_LIBEXEC+'liblto_plugin.so'
           
           def need(ok,msg):
               if not ok: raise ValueError(msg)
@@ -435,6 +444,40 @@ jobs:
                       verified[r]="install-only-noop"
                       print("SDK exact GCC musl install-only no-op",rel,18,FIXINC_SHA,flush=True)
                       return
+                  if rel in QUARANTINE:
+                      need(p==r,"unexpected alias to quarantined GCC data")
+                      if r in verified:return
+                      size,digest,kind=QUARANTINE[rel]
+                      need(r.is_file() and r.stat().st_size==size and sha(r)==digest
+                           and r.stat().st_mode&0o111,"quarantined GCC exact data mismatch: "+rel)
+                      if kind=='libtool':
+                          data=r.read_bytes()
+                          need(all(b in (9,10,13) or 32<=b<127 for b in data),"invalid libtool metadata bytes")
+                          text=data.decode('ascii')
+                          need(text.startswith('# liblto_plugin.la - a libtool library file')
+                               and re.search(r"^dlname='liblto_plugin[.]so'$",text,re.M),
+                               "unexpected libtool archive metadata")
+                          # Never source this file; direct GCC/ld consumes the .so.
+                      r.chmod(0o600)
+                      need(sha(r)==digest and not r.stat().st_mode&0o111,"failed metadata quarantine")
+                      verified[r]="quarantined-data"
+                      print("SDK quarantined exact non-runtime data",rel,size,digest,flush=True)
+                      return
+                  if rel==LTO_DSO:
+                      need(p==r,"unexpected alias to LTO module")
+                      if r in verified:return
+                      names,interp=elf(r)
+                      hdr=subprocess.run(['readelf','-h',str(r)],check=True,capture_output=True,text=True,timeout=10,
+                                         env={**os.environ,'LC_ALL':'C'}).stdout
+                      need(not interp and re.search(r'Type:.*DYN',hdr),"LTO module not a shared object")
+                      closure(r)
+                      digest=sha(r)
+                      # GCC 14.3.0 gcc.cc finds LTOPLUGINSONAME with R_OK, not X_OK.
+                      r.chmod(0o600)
+                      need(not r.stat().st_mode&0o111 and sha(r)==digest,"failed LTO data-only mode")
+                      verified[r]="LTO-DSO"
+                      print("SDK exact loadable LTO module, not executable launcher",rel,r.stat().st_size,digest,flush=True)
+                      return
                   if r in verified or r in unknown:return
                   need(r.is_file() and r.stat().st_mode & 0o111,'not executable tool: '+str(p.relative_to(root)))
                   with r.open('rb') as f: magic=f.read(4)
@@ -443,7 +486,10 @@ jobs:
                       names,interp=elf(r)
                       # Hidden bundled ELF runs only through an exact verified launcher.
                       if not (r.name.startswith('.') and r.name.endswith('.bin')):
-                          need(not names and not interp,'unwrapped dynamic host tool: '+rel)
+                          if names or interp:
+                              print("Unknown authenticated dynamic host ELF",rel,r.stat().st_size,sha(r),flush=True)
+                              unknown.add(r)
+                              return
                       closure(r);verified[r]='ELF'
                       print('SDK host ELF',rel,r.stat().st_size,sha(r),flush=True);return
                   if r.stat().st_size>MAX_SCRIPT:
@@ -471,13 +517,21 @@ jobs:
                   for p in sorted(d.rglob('*')):
                       if p.is_dir():continue
                       r=contained(p,root)
-                      if not r.is_file() or not (r.stat().st_mode&0o111):continue
+                      if not r.is_file():continue
+                      if str(r.relative_to(root)) in QUARANTINE or str(r.relative_to(root))==LTO_DSO:
+                          need(p==r,"unexpected alias to non-executable GCC data")
+                      elif not (r.stat().st_mode&0o111):continue
                       count+=1;need(count<=MAX_TOOLS,'tool count limit')
                       candidate(p)
               for app in ('gcc','ld','as','ar'):
                   p=root/'bin'/(PREFIX+app);need(p.exists(),'missing required tool '+app);candidate(p)
                   need(verified.get(p.resolve(strict=True)) in ('ELF','launcher'),'required tool not approved: '+app)
               need(not unknown,"SDK unknown launcher(s): "+", ".join(str(r.relative_to(root)) for r in sorted(unknown)))
+              for rel in QUARANTINE:
+                  p=root/rel
+                  need(verified.get(p)=="quarantined-data" and not p.stat().st_mode&0o111,
+                       "expected GCC metadata not quarantined: "+rel)
+              need(verified.get(root/LTO_DSO)=="LTO-DSO","expected exact LTO module not audited")
               for r, kind in list(verified.items()):
                   if kind=="ELF" and r.name.startswith(".") and r.name.endswith(".bin"):
                       launcher=r.with_name(r.name[1:-4])
