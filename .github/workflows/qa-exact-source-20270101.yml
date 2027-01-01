@@ -95,6 +95,8 @@ jobs:
           MAX_SELECTED_MEMBERS = 50000
           TARGET = "builder/staging_dir/toolchain-mips_24kc_gcc-14.3.0_musl"
           VERSION = "builder/include/version.mk"
+          HOST = "builder/staging_dir/host/lib"
+          MAX_HOST = 512 * 1024**2
           CONFIG_SHA = "48126565479043932b444e598eb09a3d5723bcb50cadfdd6930aef2f61e352a7"
           COMPRESSED = [
               "014ac6453c34f79cc163f6567c184e5eb0b48cdc07ecbfb1388d90e95ac90b02",
@@ -133,10 +135,10 @@ jobs:
               return not root or path == root or path.startswith(root + "/")
           
           def related(path):
-              return any(under(path, x) or under(x, path) for x in (TARGET, VERSION))
+              return any(under(path, x) or under(x, path) for x in (TARGET, HOST, VERSION))
           
           def selected(path):
-              return under(path, TARGET) or path == VERSION
+              return under(path, TARGET) or under(path, HOST) or path == VERSION
           
           def whiteout(path):
               name = posixpath.basename(path)
@@ -167,7 +169,7 @@ jobs:
               need(not getattr(m, "sparse", None), "sparse member: " + path)
           
           def scan_layer(tar, final):
-              seen = {}; count = 0; size = 0
+              seen = {}; count = 0; size = 0; hostsize = 0; hostcount = 0
               for m in tar:
                   count += 1; need(count <= MAX_MEMBERS, "layer member limit")
                   path = canonical(m.name)
@@ -186,15 +188,20 @@ jobs:
                   need(path not in seen, "duplicate selected member: " + path)
                   seen[path] = m
                   if m.isreg(): size += m.size
+                  if under(path, HOST):
+                      hostcount += 1
+                      if m.isreg(): hostsize += m.size
+                      need(hostcount <= 25000 and hostsize <= MAX_HOST, "host library subtree limits")
                   need(len(seen) <= MAX_SELECTED_MEMBERS and size <= MAX_SELECTED,
                        "selected SDK limits")
               if final:
                   need(TARGET in seen and seen[TARGET].isdir(), "missing final SDK root")
+                  need(HOST in seen and seen[HOST].isdir(), "missing final SDK host library root")
                   need(VERSION in seen and seen[VERSION].isreg() and seen[VERSION].size <= 1024*1024,
                        "missing final SDK version")
                   for path, m in seen.items():
                       parent = posixpath.dirname(path)
-                      while under(parent, TARGET):
+                      while under(parent, TARGET) or under(parent, HOST):
                           need(parent not in seen or seen[parent].isdir(),
                                "selected non-directory ancestor: " + parent)
                           parent = posixpath.dirname(parent)
@@ -203,11 +210,14 @@ jobs:
           def materialize(tar, members, dest):
               root = dest / pathlib.PurePosixPath(TARGET).name
               version = dest / "version.mk"
+              host = dest / "host" / "lib"
               def mapped(path):
                   if path == VERSION: return version
+                  if under(path, HOST): return host / path[len(HOST):].lstrip("/")
                   need(under(path, TARGET), "mapped path outside target")
                   return root / path[len(TARGET):].lstrip("/")
               root.mkdir(mode=0o700)
+              host.mkdir(mode=0o700, parents=True)
               for path, m in sorted(members.items(), key=lambda x: x[0].count("/")):
                   if m.isdir():
                       mapped(path).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -225,7 +235,8 @@ jobs:
                   before = len(pending)
                   for path, m in list(pending.items()):
                       link = canonical(m.linkname)
-                      need(under(link, TARGET) and link in members, "foreign hardlink")
+                      subtree = HOST if under(path, HOST) else TARGET
+                      need(under(link, subtree) and link in members, "foreign hardlink")
                       source = mapped(link)
                       if not source.exists(): continue
                       need(source.is_file() and not source.is_symlink(), "invalid hardlink target")
@@ -237,16 +248,18 @@ jobs:
               # Symlinks last: no symlink can be an ancestor during writes.
               for path, m in members.items():
                   if not m.issym(): continue
-                  need(under(path, TARGET) and m.linkname and len(m.linkname) <= 4096
+                  subtree = HOST if under(path, HOST) else TARGET
+                  need(under(path, subtree) and m.linkname and len(m.linkname) <= 4096
                        and not m.linkname.startswith("/") and "\\" not in m.linkname and "\x00" not in m.linkname,
                        "unsafe symlink")
                   norm = posixpath.normpath(posixpath.join(posixpath.dirname(path), m.linkname))
-                  need(under(norm, TARGET), "symlink escapes target")
+                  need(under(norm, subtree), "symlink escapes target")
                   target = mapped(path)
                   target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                   target.symlink_to(m.linkname)
-              for path in root.rglob("*"):
-                  if path.is_symlink(): path.resolve(strict=True).relative_to(root)
+              for subtree in (root, host):
+                  for path in subtree.rglob("*"):
+                      if path.is_symlink(): path.resolve(strict=True).relative_to(subtree)
               need(version.is_file() and not version.is_symlink(), "invalid copied version")
           
           def extract(save, dest, config_sha=CONFIG_SHA, compressed=COMPRESSED, final_digest=FINAL):
@@ -345,6 +358,123 @@ jobs:
                       assert not mode & (stat.S_ISUID | stat.S_ISGID), str(path)
           print("Copied SDK toolchain path/type closure PASS")
           PY
+          # Official release SDK Makefile runs scripts/bundle-libraries.sh on
+          # host tools. Exactly match its generated launcher template, validate
+          # each hidden host ELF and all static DT_NEEDED closure before running
+          # any SDK program. Authenticated sibling host/lib is copied as data.
+          cat > "$RUNNER_TEMP/validate-sdk-host.py" <<'HOST_PY'
+          """Read-only validation of official OpenWrt SDK bundler launchers. Never execute SDK code."""
+          import hashlib, json, os, pathlib, re, stat, subprocess, sys
+          LOADER='ld-linux-x86-64.so.2'
+          PREFIX='mips-openwrt-linux-musl-'
+          MAX_TOOLS=512
+          MAX_SCRIPT=2048
+          MAX_ELF=256*1024**2
+          
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def contained(path,root):
+              resolved=path.resolve(strict=True);resolved.relative_to(root);return resolved
+          def sha(path):
+              h=hashlib.sha256()
+              with path.open('rb') as f:
+                  for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+              return h.hexdigest()
+          def expected(wrapper,host):
+              rel=os.path.relpath(host,wrapper.parent).replace(os.sep,'/')
+              need(rel and not rel.startswith('/') and re.fullmatch(r'[A-Za-z0-9._/-]+',rel),'unsafe relative host library path')
+              name=wrapper.name
+              need(re.fullmatch(r'[A-Za-z0-9._+-]+',name),'unsafe launcher name')
+              # Exact template from official scripts/bundle-libraries.sh blob621bf579...
+              return ('#!/usr/bin/env bash\n'
+                      'dir="$(dirname "$0")"\n'
+                      'export RUNAS_ARG0="$0"\n'
+                      'export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$dir/'+rel+'/runas.so"\n'
+                      'exec "$dir/'+rel+'/'+LOADER+'" --library-path "$dir/'+rel+'/" "$dir/.'+name+'.bin" "$@"\n').encode()
+          def elf(path):
+              need(path.is_file() and 0<path.stat().st_size<=MAX_ELF,'host ELF path/size: '+str(path))
+              with path.open('rb') as f: need(f.read(4)==b'\x7fELF','not host ELF: '+str(path))
+              out=subprocess.run(['readelf','-h','-l','-d',str(path)],check=True,capture_output=True,text=True,timeout=10,
+                                 env={**os.environ,'LC_ALL':'C'}).stdout
+              need('ELF64' in out and re.search(r'Data:.*little endian',out) and re.search(r'Machine:.*X86-64',out),
+                   'wrong host ELF ABI: '+str(path))
+              need(not re.search(r'\((?:RPATH|RUNPATH|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)',out),'unverified loader search/aux tag: '+str(path))
+              names=re.findall(r'\(NEEDED\).*?\[([^]]+)\]',out)
+              need(all(re.fullmatch(r'[A-Za-z0-9._+-]+',n) for n in names),'invalid host library dependency')
+              return names, bool(re.search(r'\bINTERP\b',out))
+          def validate(root,host):
+              root=root.resolve(strict=True);host=host.resolve(strict=True)
+              need(root.parent/'host'/'lib'==host,'host library layout')
+              loader=contained(host/LOADER,host);runas=contained(host/'runas.so',host)
+              checked={}
+              def closure(path):
+                  path=path.resolve(strict=True)
+                  if path in checked:return
+                  need(len(checked)<1024,"host dependency count limit")
+                  names,interp=elf(path);checked[path]=(names,interp)
+                  if path.is_relative_to(host):
+                      print("SDK host library",str(path.relative_to(host)),path.stat().st_size,sha(path),flush=True)
+                  for name in names:
+                      dep=contained(host/name,host)
+                      closure(dep)
+              closure(loader);closure(runas)
+              verified={}
+              def candidate(p):
+                  r=contained(p,root)
+                  if r in verified:return
+                  need(r.is_file() and r.stat().st_mode & 0o111,'not executable tool: '+str(p.relative_to(root)))
+                  with r.open('rb') as f: magic=f.read(4)
+                  rel=str(r.relative_to(root))
+                  if magic==b'\x7fELF':
+                      names,interp=elf(r)
+                      # Hidden bundled ELF runs only through an exact verified launcher.
+                      if not (r.name.startswith('.') and r.name.endswith('.bin')):
+                          need(not names and not interp,'unwrapped dynamic host tool: '+rel)
+                      closure(r);verified[r]='ELF'
+                      print('SDK host ELF',rel,r.stat().st_size,sha(r),flush=True);return
+                  need(r.stat().st_size<=MAX_SCRIPT,'unexpected executable script size: '+rel)
+                  data=r.read_bytes();want=expected(r,host)
+                  if data!=want:
+                      # Public authenticated SDK bytes, printable small only, no execution.
+                      print('Unknown authenticated SDK launcher',rel,len(data),sha(r),flush=True)
+                      if len(data)<=1024 and all(b in (9,10,13) or 32<=b<127 for b in data):
+                          print(data.decode('ascii'),flush=True)
+                      raise ValueError('SDK launcher template mismatch: '+rel)
+                  raw=contained(r.with_name('.'+r.name+'.bin'),root)
+                  need(raw.parent==r.parent and raw.name=='.'+r.name+'.bin','hidden ELF relationship mismatch: '+rel)
+                  closure(raw);verified[r]='launcher';verified[raw]='ELF'
+                  print('SDK exact launcher',rel,len(data),sha(r),'hidden',raw.name,raw.stat().st_size,sha(raw),flush=True)
+              # All executable regular files / alias targets in compiler-owned executable directories.
+              dirs=[root/'bin',root/'mips-openwrt-linux-musl'/'bin',root/'libexec']
+              count=0
+              for d in dirs:
+                  d=contained(d,root);need(d.is_dir(),'missing compiler executable directory')
+                  for p in sorted(d.rglob('*')):
+                      if p.is_dir():continue
+                      r=contained(p,root)
+                      if not r.is_file() or not (r.stat().st_mode&0o111):continue
+                      count+=1;need(count<=MAX_TOOLS,'tool count limit')
+                      candidate(p)
+              for app in ('gcc','ld','as','ar'):
+                  p=root/'bin'/(PREFIX+app);need(p.exists(),'missing required tool '+app);candidate(p)
+              for r, kind in list(verified.items()):
+                  if kind=="ELF" and r.name.startswith(".") and r.name.endswith(".bin"):
+                      launcher=r.with_name(r.name[1:-4])
+                      need(verified.get(launcher)=="launcher","hidden ELF lacks exact matching launcher: "+str(r.relative_to(root)))
+              print('Host dependency closure',len(checked),'ELF files; all DT_NEEDED names in authenticated host/lib, no RPATH/RUNPATH/aux tags',flush=True)
+              print('SDK host executable/template verification PASS',len(verified),'unique files',flush=True)
+              return {str(r):sha(r) for r in verified}
+          
+          if __name__=='__main__':
+              try:
+                  verified=validate(pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]))
+                  with open(sys.argv[3],"x") as out: json.dump(verified,out,sort_keys=True)
+              except Exception as e:
+                  print('SDK host launcher gate failed:',type(e).__name__,str(e),file=sys.stderr)
+                  raise SystemExit(1)
+          HOST_PY
+          unset LD_PRELOAD LD_LIBRARY_PATH RUNAS_ARG0 GCC_EXEC_PREFIX COMPILER_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH
+          timeout 120 python3 -B "$RUNNER_TEMP/validate-sdk-host.py" "$root" "$RUNNER_TEMP/mips-toolchain/host/lib" "$RUNNER_TEMP/verified-sdk-host.json"
           # Reproduce the official *compact* archive wrapper transform from
           # OpenWrt v25.12.6 target/toolchain/Makefile, on this scratch copy only.
           # Wrapper bytes independently match the existing compact SHA pin.
@@ -365,19 +495,24 @@ jobs:
             raw="$(realpath -e "$name")"
             case "$raw" in "$root/bin/"*) ;; *) echo "Raw tool outside copied bin: $name"; exit 1 ;; esac
             test "$raw" != "$wrapper"
-            LC_ALL=C readelf -h "$raw" > "$RUNNER_TEMP/mips-raw-tool.elf"
-            grep -q 'Class:.*ELF64' "$RUNNER_TEMP/mips-raw-tool.elf"
-            grep -q 'Data:.*little endian' "$RUNNER_TEMP/mips-raw-tool.elf"
-            grep -q 'Machine:.*X86-64' "$RUNNER_TEMP/mips-raw-tool.elf"
-            sha256sum "$raw"
+            python3 - "$RUNNER_TEMP/verified-sdk-host.json" "$raw" <<'PY'
+          import hashlib, json, pathlib, sys
+          verified = json.load(open(sys.argv[1]))
+          path = pathlib.Path(sys.argv[2])
+          digest=hashlib.sha256()
+          with path.open("rb") as f:
+              for chunk in iter(lambda:f.read(1024*1024),b""): digest.update(chunk)
+          assert verified.get(str(path)) == digest.hexdigest(), "SDK executable changed or unverified"
+          print("Verified raw SDK tool bytes",path.name,digest.hexdigest())
+          PY
           }
           for app in gcc ld as ar; do
             p="$root/bin/mips-openwrt-linux-musl-$app"
             if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "Missing required raw tool: $app"; exit 1; fi
             verify_raw "$p"
           done
-          # Phase 1: before replacing any raw names, pin/copy each actual ELF.
-          # This preserves bytes even when a legitimate optional alias points
+          # Phase 1: before replacing any raw names, pin/copy each verified SDK launcher or static ELF.
+          # This preserves the exact launcher/ELF bytes even when an optional alias points
           # at another raw tool name that will become a wrapper symlink.
           for app in cc gcc g++ c++ cpp ld as; do
             p="$root/bin/mips-openwrt-linux-musl-$app"
@@ -446,6 +581,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unset LD_PRELOAD LD_LIBRARY_PATH RUNAS_ARG0 GCC_EXEC_PREFIX COMPILER_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH STAGING_DIR
           cc="$CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER"
           ar="${cc%gcc}ar"
           test -x "$cc"
@@ -488,6 +624,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unset LD_PRELOAD LD_LIBRARY_PATH RUNAS_ARG0 GCC_EXEC_PREFIX COMPILER_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH STAGING_DIR
           ulimit -c 0
           cc="$CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER"
           qemu-mips --version
@@ -541,6 +678,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unset LD_PRELOAD LD_LIBRARY_PATH RUNAS_ARG0 GCC_EXEC_PREFIX COMPILER_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH STAGING_DIR
           cargo +nightly-2026-11-25 build --locked -j2 -Z build-std=std,panic_abort --release --target mips-unknown-linux-musl
           echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
       - name: Verify ELF32 O32 soft float and QEMU 24Kc smoke
