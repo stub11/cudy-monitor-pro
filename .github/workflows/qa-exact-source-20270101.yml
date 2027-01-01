@@ -321,10 +321,13 @@ jobs:
           cleanup
           trap - EXIT
           root="$RUNNER_TEMP/mips-toolchain/$sdk_tc"
-          test -d "$root/bin" && test ! -L "$root"
+          test -d "$root/bin"
+          test ! -L "$root"
+          test ! -L "$root/bin"
           root="$(realpath "$root")"
           test "$root" = "$(realpath "$RUNNER_TEMP/mips-toolchain")/$sdk_tc"
-          test -f "$RUNNER_TEMP/mips-toolchain/version.mk" && test ! -L "$RUNNER_TEMP/mips-toolchain/version.mk"
+          test -f "$RUNNER_TEMP/mips-toolchain/version.mk"
+          test ! -L "$RUNNER_TEMP/mips-toolchain/version.mk"
           grep -Fx 'REVISION:=r33311-981c978eff' "$RUNNER_TEMP/mips-toolchain/version.mk"
           # SDK contains the raw staging toolchain. Resolve every symlink before
           # executing any copied tool; forbid external, broken or special entries.
@@ -346,33 +349,72 @@ jobs:
           # OpenWrt v25.12.6 target/toolchain/Makefile, on this scratch copy only.
           # Wrapper bytes independently match the existing compact SHA pin.
           wrapper="$root/bin/mips-openwrt-linux-musl-wrapper.sh"
-          test ! -e "$wrapper" && test ! -L "$wrapper"
+          test ! -e "$wrapper"
+          test ! -L "$wrapper"
           timeout 50 curl --http1.1 --proto '=https' --proto-redir '=https' --fail --location --max-redirs 2 --retry 0 --connect-timeout 10 --max-time 40 --max-filesize 4096 'https://raw.githubusercontent.com/openwrt/openwrt/64900e756efa667774214f9c6b17c113222e01f7/target/toolchain/files/wrapper.sh' -o "$RUNNER_TEMP/mips-wrapper.sh"
           echo "618b17ed6e033c22948c19a566308fbe6ebcd4373796bd86e70e8547a8b5e26d  $RUNNER_TEMP/mips-wrapper.sh" | sha256sum -c -
           install -m 0755 "$RUNNER_TEMP/mips-wrapper.sh" "$wrapper"
-          for app in cc gcc g++ c++ cpp ld as; do
+          # Only raw executables that actually exist in the authenticated SDK
+          # are transformed. The official compact Makefile likewise treats raw
+          # aliases as optional. Required tools use explicit standalone guards.
+          declare -a present=()
+          verify_raw() {
+            local name="$1" raw
+            test -f "$name"
+            test -x "$name"
+            raw="$(realpath -e "$name")"
+            case "$raw" in "$root/bin/"*) ;; *) echo "Raw tool outside copied bin: $name"; exit 1 ;; esac
+            test "$raw" != "$wrapper"
+            LC_ALL=C readelf -h "$raw" > "$RUNNER_TEMP/mips-raw-tool.elf"
+            grep -q 'Class:.*ELF64' "$RUNNER_TEMP/mips-raw-tool.elf"
+            grep -q 'Data:.*little endian' "$RUNNER_TEMP/mips-raw-tool.elf"
+            grep -q 'Machine:.*X86-64' "$RUNNER_TEMP/mips-raw-tool.elf"
+            sha256sum "$raw"
+          }
+          for app in gcc ld as ar; do
             p="$root/bin/mips-openwrt-linux-musl-$app"
-            test -f "$p" && test -x "$p" && test ! -e "$p.bin" && test ! -L "$p.bin"
-            case "$(realpath "$p")" in "$root/bin/"*) ;; *) exit 1 ;; esac
-            mv -- "$p" "$p.bin"
-            ln -s -- 'mips-openwrt-linux-musl-wrapper.sh' "$p"
+            if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo "Missing required raw tool: $app"; exit 1; fi
+            verify_raw "$p"
           done
-          # Revalidate every transformed .bin, in case a raw alias pointed to
-          # another name that was replaced with the wrapper during conversion.
+          # Phase 1: before replacing any raw names, pin/copy each actual ELF.
+          # This preserves bytes even when a legitimate optional alias points
+          # at another raw tool name that will become a wrapper symlink.
           for app in cc gcc g++ c++ cpp ld as; do
             p="$root/bin/mips-openwrt-linux-musl-$app"
-            test "$(realpath "$p")" = "$wrapper"
-            target="$(realpath "$p.bin")"
-            case "$target" in "$root/bin/"*) ;; *) exit 1 ;; esac
-            test "$target" != "$wrapper" && test -f "$target" && test -x "$target"
+            if [ ! -e "$p" ] && [ ! -L "$p" ]; then
+              echo "Optional SDK raw alias absent, left absent: $app"
+              continue
+            fi
+            verify_raw "$p"
+            test ! -e "$p.bin"
+            test ! -L "$p.bin"
+            raw="$(realpath -e "$p")"
+            install -m 0755 "$raw" "$p.bin"
+            cmp -s "$raw" "$p.bin"
+            test ! -L "$p.bin"
+            present+=("$app")
+          done
+          # Phase 2: replace only previously verified, copied names inside the
+          # disposable SDK tree; no synthetic binary and no dangling alias.
+          for app in "${present[@]}"; do
+            p="$root/bin/mips-openwrt-linux-musl-$app"
+            rm -- "$p"
+            ln -s -- 'mips-openwrt-linux-musl-wrapper.sh' "$p"
+            test "$(realpath -e "$p")" = "$wrapper"
+            test "$(realpath -e "$p.bin")" = "$p.bin"
+            test -f "$p.bin"
+            test -x "$p.bin"
           done
           cc="$root/bin/mips-openwrt-linux-musl-gcc"
           wrapper="$root/bin/mips-openwrt-linux-musl-wrapper.sh"
-          test -x "$cc" && test -x "$wrapper" && test -x "$cc.bin"
+          test -x "$cc"
+          test -x "$wrapper"
+          test -x "$cc.bin"
           test "$(realpath "$cc")" = "$wrapper"
           gcc_bin="$(realpath "$cc.bin")"
           case "$gcc_bin" in "$root/bin/"*) ;; *) echo 'Compiler executable escaped verified archive'; exit 1 ;; esac
-          test -f "$gcc_bin" && test -x "$gcc_bin"
+          test -f "$gcc_bin"
+          test -x "$gcc_bin"
           echo "618b17ed6e033c22948c19a566308fbe6ebcd4373796bd86e70e8547a8b5e26d  $wrapper" | sha256sum -c -
           ar="$root/bin/mips-openwrt-linux-musl-ar"
           test -x "$ar"
@@ -386,7 +428,8 @@ jobs:
           # no host library fallback, all resolved paths inside verified sysroot.
           for object in libc.a libgcc.a crt1.o crti.o crtn.o crtbeginT.o crtend.o; do
             path="$("$cc" -print-file-name="$object")"
-            test "${path:0:1}" = / && test -f "$path"
+            test "${path:0:1}" = /
+            test -f "$path"
             path="$(realpath "$path")"
             case "$path" in "$root/"*) ;; *) echo "Outside verified sysroot: $object"; exit 1 ;; esac
             sha256sum "$path"
