@@ -1,3 +1,9 @@
+
+# Explicit synthetic route inputs; no production environment or credentials.
+import os as _fixture_os
+_fixture_os.environ["CUDY_TELEGRAM_CHAT_ID"]="-1000000000001"
+_fixture_os.environ["CUDY_TELEGRAM_TOPIC_ID"]="4242"
+_fixture_os.environ["CUDY_NETIS_N6_APK_MESSAGE_ID"]="7777"
 import importlib.util
 import os
 from pathlib import Path
@@ -25,7 +31,7 @@ class PublisherTests(TestCase):
         self.ipk = release("cudy-monitor-v1.2.10", "cudy-monitor-pro_1.2.10-1_aarch64-3.10.ipk")
         env = patch.dict(os.environ, {
             "GH_TOKEN": "test-github", "CUDY_TELEGRAM_BOT_TOKEN": "test-telegram",
-            "CUDY_TELEGRAM_CHAT_ID": "@test-group", "CUDY_TELEGRAM_TOPIC_ID": "87621"
+            "CUDY_TELEGRAM_CHAT_ID": "-1000000000001", "CUDY_TELEGRAM_TOPIC_ID": "4242"
         })
         env.start()
         self.addCleanup(env.stop)
@@ -76,7 +82,7 @@ class PublisherTests(TestCase):
              patch.object(publisher, "telegram_send") as send:
             self.assertEqual(publisher.main(), 0)
             send.assert_called_once()
-            self.assertEqual(send.call_args.args[2], 87621)
+            self.assertEqual(send.call_args.args[2], 4242)
             self.assertIn("1.2.10", send.call_args.args[3])
             self.assertEqual(calls[-1], "git/refs")
             self.assertEqual(calls.count("git/refs"), 2)
@@ -104,14 +110,14 @@ class PublisherTests(TestCase):
     def test_telegram_full_response_larger_than_4096_bytes(self):
         import json
         from unittest.mock import MagicMock
-        result = json.dumps({"ok":True,"result":{"message_id":99,
+        result = json.dumps({"ok":True,"result":{"chat":{"id":-1000000000001},"message_thread_id":4242,"message_id":99,
                 "text":"Тест " * 2000}},ensure_ascii=False).encode("utf-8")
         response=MagicMock()
         response.read.return_value=result
         context=MagicMock()
         context.__enter__.return_value=response
         with patch.object(publisher,"urlopen",return_value=context):
-            publisher.telegram_send("fake-token","@test-group",87621,
+            publisher.telegram_send("fake-token","-1000000000001",4242,
                                     publisher.message("1.2.10"),version="1.2.10")
         self.assertGreater(len(result),4096)
 
@@ -171,17 +177,17 @@ class PublisherTests(TestCase):
         import json
         from unittest.mock import MagicMock
         response = MagicMock()
-        response.read.return_value = b'{"ok":true,"result":{"message_id":42}}'
+        response.read.return_value = b'{"ok":true,"result":{"chat":{"id":-1000000000001},"message_thread_id":4242,"message_id":42}}'
         context = MagicMock()
         context.__enter__.return_value = response
         with patch.object(publisher, "urlopen", return_value=context) as opener:
             publisher.telegram_send(
-                "test-telegram", "@test-group", 87621,
+                "test-telegram", "-1000000000001", 4242,
                 publisher.message("1.2.11"), version="1.2.11"
             )
         request = opener.call_args.args[0]
         payload = json.loads(request.data)
-        self.assertEqual(payload["message_thread_id"], 87621)
+        self.assertEqual(payload["message_thread_id"], 4242)
         self.assertTrue(payload["disable_notification"])
         self.assertEqual(payload["parse_mode"], "HTML")
         self.assertEqual(len(payload["reply_markup"]["inline_keyboard"]), 2)

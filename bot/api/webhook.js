@@ -28,16 +28,25 @@ function htmlEscape(value) {
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[c]);
 }
+// The exact numeric forum pair comes only from private operator configuration.
+// Vercel deployments may use either existing env spelling; disagreement denies.
+function configuredTopic() {
+  const primaryChat=String(process.env.CUDY_TELEGRAM_CHAT_ID||'').trim();
+  const alternateChat=String(process.env.CHAT_ID||'').trim();
+  const primaryTopic=String(process.env.CUDY_TELEGRAM_TOPIC_ID||'').trim();
+  const alternateTopic=String(process.env.TOPIC_ID||'').trim();
+  if ((primaryChat&&alternateChat&&primaryChat!==alternateChat)||(primaryTopic&&alternateTopic&&primaryTopic!==alternateTopic)) return null;
+  const chat=primaryChat||alternateChat,topic=primaryTopic||alternateTopic;
+  if(!/^-100[0-9]{7,15}$/.test(chat)||!Number.isSafeInteger(Number(chat))||!/^[1-9][0-9]{0,14}$/.test(topic)||!Number.isSafeInteger(Number(topic)))return null;
+  return {chat,topic:Number(topic)};
+}
 function targetChat(chat) {
-  if (!chat || !['supergroup', 'group'].includes(chat.type)) return false;
-  const expected = String(process.env.CUDY_TELEGRAM_CHAT_ID || '@zapret2keenetic');
-  if (/^-?\d+$/.test(expected)) return String(chat.id) === expected;
-  return (chat.username || '').toLowerCase() === expected.replace(/^@/, '').toLowerCase();
+  const route=configuredTopic();
+  return !!route&&chat?.type==='supergroup'&&String(chat.id)===route.chat;
 }
 function targetTopic(message) {
-  return message && Number(message.message_thread_id) === Number(
-    process.env.CUDY_TELEGRAM_TOPIC_ID || config.topic_id
-  );
+  const route=configuredTopic();
+  return !!route&&Number.isSafeInteger(message?.message_thread_id)&&message.message_thread_id===route.topic;
 }
 async function api(method, payload, token) {
   const url = 'https://api.telegram.org/bot' + token + '/' + method;
@@ -989,4 +998,4 @@ module.exports = async function handler(req, res) {
   }
   res.statusCode = 200; res.end('OK');
 };
-module.exports._test = { webhookSecret, equalSecret, targetChat, targetTopic, processUpdate, allowReaction, diagnosticKeyboard, handleDiagnosticCallback, mediaCommand, mediaStoreKey, mediaReaction, nativeEmojiForText, handleOtaFollowup, handleOtaStructuredStatus, handleOtaDialogue, handleIssueReplyTarget, handleNetisN6Followup, handleNetisN6Dialogue, handleHistoricNetisN6Reply, handleAutonomousTesterReport };
+module.exports._test = { webhookSecret, equalSecret, configuredTopic, targetChat, targetTopic, processUpdate, allowReaction, diagnosticKeyboard, handleDiagnosticCallback, mediaCommand, mediaStoreKey, mediaReaction, nativeEmojiForText, handleOtaFollowup, handleOtaStructuredStatus, handleOtaDialogue, handleIssueReplyTarget, handleNetisN6Followup, handleNetisN6Dialogue, handleHistoricNetisN6Reply, handleAutonomousTesterReport };

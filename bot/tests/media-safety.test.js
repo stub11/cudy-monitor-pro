@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -26,8 +29,8 @@ test('media commands parse only bounded, explicit categories',()=>{
 test('only group administrator in specified topic can save Telegram-hosted sticker',async()=>{
  const env=['CUDY_TELEGRAM_BOT_TOKEN','CUDY_TELEGRAM_CHAT_ID','CUDY_TELEGRAM_TOPIC_ID','STORAGE_KV_REST_API_URL','STORAGE_KV_REST_API_TOKEN','UPSTASH_REDIS_REST_URL','UPSTASH_REDIS_REST_TOKEN'];
  const prev=Object.fromEntries(env.map(k=>[k,process.env[k]]));const oldFetch=global.fetch;
- Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fake-bot',CUDY_TELEGRAM_CHAT_ID:'-1003834368989',
- CUDY_TELEGRAM_TOPIC_ID:'87621',STORAGE_KV_REST_API_URL:'https://redis.test.invalid',
+ Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fake-bot',CUDY_TELEGRAM_CHAT_ID:'-1000000000001',
+ CUDY_TELEGRAM_TOPIC_ID:'4242',STORAGE_KV_REST_API_URL:'https://redis.test.invalid',
  STORAGE_KV_REST_API_TOKEN:'fixture'});delete process.env.UPSTASH_REDIS_REST_URL;delete process.env.UPSTASH_REDIS_REST_TOKEN;
  const store=new Map(),sent=[];let role='member';
  global.fetch=async(url,opts)=>{
@@ -44,11 +47,11 @@ test('only group administrator in specified topic can save Telegram-hosted stick
   return {ok:true,json:async()=>({ok:true,result:method==='getChatMember'?{status:role}:true})};
  };
  let seq=12340;const secret=crypto.createHash('sha256').update('fake-bot|cudyapp-topic-webhook-v1').digest('hex');
- async function invoke(thread=87621,replyId='CAACAgIAAxkBAIexample_file_ID_123456789'){
+ async function invoke(thread=4242,replyId='CAACAgIAAxkBAIexample_file_ID_123456789'){
   const id=++seq;const res={statusCode:200,setHeader(){},end(){}};
   await bot({method:'POST',headers:{'x-telegram-bot-api-secret-token':secret},body:{
    update_id:id,message:{message_id:id,message_thread_id:thread,text:'/cudy_media add 1',
-    chat:{id:-1003834368989,type:'supergroup'},from:{id:52,is_bot:false},
+    chat:{id:-1000000000001,type:'supergroup'},from:{id:52,is_bot:false},
     reply_to_message:{message_id:id-1,message_thread_id:thread,sticker:{file_id:replyId}}}
   }},res);assert.equal(res.statusCode,200);
  }
@@ -57,7 +60,7 @@ test('only group administrator in specified topic can save Telegram-hosted stick
   role='administrator';
   await invoke(87622);assert.equal([...store.keys()].some(k=>k.startsWith('cudy:media')),false,'wrong topic cannot add');
   await invoke();assert.ok([...store.keys()].some(k=>k.startsWith('cudy:media')),'admin saves sticker');
-  assert.equal(sent.filter(x=>x.method==='sendMessage').at(-1).payload.message_thread_id,87621);
+  assert.equal(sent.filter(x=>x.method==='sendMessage').at(-1).payload.message_thread_id,4242);
   assert.equal(sent.some(x=>x.method==='sendSticker'),false,'configuration never auto sends media');
  }finally{
   global.fetch=oldFetch;

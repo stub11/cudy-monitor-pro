@@ -29,7 +29,7 @@ async function test(engine,label){
     const status=await original('/api/status').then(r=>r.json());
     try{
       window.fetch=(url,opts)=>url==='/api/status'
-       ?Promise.resolve({ok:true,status:200,json:async()=>({...status,temps:[]})})
+       ?Promise.resolve({ok:true,status:200,json:async()=>({...status,temps:[],cpu_temp:null,wifi_temp:null,telemetry:{...status.telemetry,temperature:'unavailable'}})})
        :original(url,opts);
       await poll();
       return {temp:document.getElementById('temp').textContent,

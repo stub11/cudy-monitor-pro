@@ -7,6 +7,8 @@ on:
       - 'cudy-monitor/src/**'
       - 'cudy-monitor/web/**'
       - 'tests/browser/**'
+      - 'tests/diagnostics-api.py'
+      - 'tests/signed-update-api.py'
       - '.github/workflows/browser-compatibility.yml'
   pull_request:
     branches: [main]
@@ -14,6 +16,8 @@ on:
       - 'cudy-monitor/src/**'
       - 'cudy-monitor/web/**'
       - 'tests/browser/**'
+      - 'tests/diagnostics-api.py'
+      - 'tests/signed-update-api.py'
       - '.github/workflows/browser-compatibility.yml'
   workflow_dispatch:
 
@@ -37,6 +41,20 @@ jobs:
       - name: Compile isolated debug server
         working-directory: cudy-monitor
         run: cargo build
+      - name: Exact signed update target negative API regression
+        run: python3 tests/signed-update-api.py
+      - name: Typed passive diagnostic API regression
+        run: python3 tests/diagnostics-api.py
+      - name: Local trust-zone policy API regression
+        run: python3 tests/local-policy-api.py
+      - name: Authenticated device inventory API regression
+        run: python3 tests/devices-api.py
+      - name: Local resource health API regression
+        run: python3 tests/health-api.py
+      - name: Local telemetry API regression
+        run: python3 tests/telemetry-api.py
+      - name: Local service discovery API regression
+        run: python3 tests/service-discovery-api.py
       - name: Install pinned Chromium and WebKit automation
         run: |
           npm install --no-save --no-package-lock playwright@1.56.1
@@ -48,15 +66,17 @@ jobs:
           export CUDY_MONITOR_AUTH_FILE="$RUNNER_TEMP/cudy-browser-test-auth"
           export CUDY_MONITOR_BIND="127.0.0.1:18247"
           export CUDY_MONITOR_NATIVE_APK=1
+          export CUDY_MONITOR_UPDATE_ACTIONS=1
           cudy-monitor/target/debug/cudy-monitor-pro &
           pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; rm -f "$CUDY_MONITOR_AUTH_FILE"' EXIT
+          trap 'kill "$pid" 2>/dev/null || true; rm -f "$CUDY_MONITOR_AUTH_FILE" "$CUDY_MONITOR_AUTH_FILE.enabled"' EXIT
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18247/health >/dev/null; then break; fi
             sleep 0.25
           done
           curl -fsS http://127.0.0.1:18247/health
           node tests/browser/browser-compat.js
+          node tests/browser/issue-71-version-metadata.js
           node tests/browser/approved-ui-viewport.js
           node tests/browser/stable-refresh.js
           node tests/browser/header-clock.js
@@ -65,6 +85,18 @@ jobs:
           node tests/browser/system-history-validity.js
           node tests/browser/settings-sensors-sidebar.js
           node tests/browser/service-metrics.js
+          node tests/browser/service-discovery.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c-shell.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c2-resources-alerts.js
+          node tests/browser/phase-c2-live.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c3-devices-ui.js
+          node tests/browser/phase-c3-live.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-c4-local-ui.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-d-diagnostics.js
+          node tests/browser/phase-d-live.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-signed-ota-ui.js
+          CUDY_BROWSER_TEST_URL=http://127.0.0.1:18247 node tests/browser/phase-signed-rollback-ui.js
+          node tests/browser/phase-signed-rollback-live.js
           node tests/browser/stale-service-controls.js
           node tests/browser/telemetry-stress.js
           node tests/browser/unknown-wan-selection.js

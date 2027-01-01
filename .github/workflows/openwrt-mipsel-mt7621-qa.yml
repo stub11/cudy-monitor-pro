@@ -1,12 +1,12 @@
-name: Build OpenWrt MIPSEL mt7621 QA APK 1.2.27 (no release)
+name: Build OpenWrt MIPSEL mt7621 QA APK (no release)
 
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/openwrt-mipsel-mt7621-qa.yml']
+    paths: ['.github/workflows/openwrt-mipsel-mt7621-qa.yml', 'scripts/openwrt-qa-package-meta.py', 'tests/test-openwrt-qa-package-meta.py', 'scripts/inspect-openwrt-apk-metadata.py', 'tests/test-openwrt-apk-metadata.py']
   pull_request:
     branches: [main]
-    paths: ['.github/workflows/openwrt-mipsel-mt7621-qa.yml']
+    paths: ['.github/workflows/openwrt-mipsel-mt7621-qa.yml', 'scripts/openwrt-qa-package-meta.py', 'tests/test-openwrt-qa-package-meta.py', 'scripts/inspect-openwrt-apk-metadata.py', 'tests/test-openwrt-apk-metadata.py']
   workflow_dispatch:
 
 permissions:
@@ -26,12 +26,14 @@ jobs:
         with:
           components: rust-src
       - uses: taiki-e/install-action@cross
-      - name: Validate source and fail closed on version changes
+      - name: Validate source metadata and exact package version
+        id: package-meta
         shell: bash
         run: |
           set -euo pipefail
-          grep -qx 'version = "1.2.27"' <(grep '^version = ' cudy-monitor/Cargo.toml)
-          grep -qx 'PKG_VERSION:=1.2.27' <(grep '^PKG_VERSION:=' packaging/openwrt/Makefile)
+          python3 scripts/openwrt-qa-package-meta.py >> "$GITHUB_OUTPUT"
+          python3 tests/test-openwrt-qa-package-meta.py
+          python3 tests/test-openwrt-apk-metadata.py
           sh -n packaging/openwrt/files/update-native.sh
           sh packaging/openwrt/tests/test-testing-channel.sh
           sh packaging/openwrt/tests/test-api-release-list.sh
@@ -58,6 +60,9 @@ jobs:
         run: |
           set -euo pipefail
           SDK="$RUNNER_TEMP/sdk"
+          VERSION="${{ steps.package-meta.outputs.version }}"
+          RELEASE="${{ steps.package-meta.outputs.release }}"
+          PACKAGE="cudy-monitor-pro-$VERSION-r$RELEASE.apk"
           mkdir -p "$SDK/package/cudy-monitor-pro/files"
           cp packaging/openwrt/Makefile "$SDK/package/cudy-monitor-pro/Makefile"
           # Package metadata must not advertise this MIPSEL build as ARM64.
@@ -70,16 +75,22 @@ jobs:
           make defconfig
           make package/cudy-monitor-pro/compile V=s -j2
           mkdir -p "$GITHUB_WORKSPACE/mipsel-qa-artifacts"
-          find bin -name 'cudy-monitor-pro-1.2.27-r1.apk' -type f -exec cp -v {} "$GITHUB_WORKSPACE/mipsel-qa-artifacts/" \;
+          mapfile -t candidates < <(find "$SDK/bin/packages" -type f -path "*/mipsel_24kc/*/$PACKAGE")
+          test "${#candidates[@]}" -eq 1
+          cp -v "${candidates[0]}" "$GITHUB_WORKSPACE/mipsel-qa-artifacts/$PACKAGE"
           test "$(find "$GITHUB_WORKSPACE/mipsel-qa-artifacts" -maxdepth 1 -name '*.apk' -type f | wc -l)" -eq 1
-          test "$(find "$SDK/bin/packages" -type f -path '*/mipsel_24kc/*/cudy-monitor-pro-1.2.27-r1.apk' | wc -l)" -eq 1
           file "$GITHUB_WORKSPACE/mipsel-qa-artifacts"/*.apk
-          file "$SDK/package/cudy-monitor-pro/files/cudy-monitor-pro" | grep -Ei 'ELF 32-bit.*MIPS'
+          file "$SDK/package/cudy-monitor-pro/files/cudy-monitor-pro" | grep -Ei 'ELF 32-bit LSB.*MIPS'
+          APK_BIN="$SDK/staging_dir/host/bin/apk"
+          test -x "$APK_BIN"
+          python3 "$GITHUB_WORKSPACE/scripts/inspect-openwrt-apk-metadata.py" --apk-tool "$APK_BIN" \
+            --artifact "$GITHUB_WORKSPACE/mipsel-qa-artifacts/$PACKAGE" \
+            --version "$VERSION-r$RELEASE" --arch mipsel_24kc
           (cd "$GITHUB_WORKSPACE/mipsel-qa-artifacts" && sha256sum ./*.apk > SHA256SUMS)
-          printf 'source_commit=%s\ncandidate_version=1.2.27\nchannel=testing\narchitecture=mipsel_24kc\ntarget=ramips/mt7621\nnot_a_stable_release=true\n' "$GITHUB_SHA" > "$GITHUB_WORKSPACE/mipsel-qa-artifacts/BUILD-INFO.txt"
+          printf 'source_commit=%s\ncandidate_version=%s\npackage_release=%s\nchannel=testing\narchitecture=mipsel_24kc\ntarget=ramips/mt7621\nnot_a_stable_release=true\n' "$GITHUB_SHA" "$VERSION" "$RELEASE" > "$GITHUB_WORKSPACE/mipsel-qa-artifacts/BUILD-INFO.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: cudy-openwrt-mipsel-24kc-mt7621-qa-1.2.27-not-released
+          name: cudy-openwrt-mipsel-24kc-mt7621-qa-${{ steps.package-meta.outputs.version }}-r${{ steps.package-meta.outputs.release }}-not-released
           path: mipsel-qa-artifacts/
           if-no-files-found: error
           retention-days: 30

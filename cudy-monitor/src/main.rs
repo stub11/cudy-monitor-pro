@@ -1,28 +1,41 @@
+mod identity;
+mod health;
+mod diagnostics;
+mod bounded_command;
+mod signed_update;
+mod devices;
+mod lan_access;
+mod local_actions;
 use std::{collections::{HashMap,VecDeque},fs,io::{Read,Write},os::unix::fs::{OpenOptionsExt,PermissionsExt},net::{TcpListener,TcpStream},process::Command,sync::{mpsc::{sync_channel,TrySendError},Arc,Mutex},thread,time::{Duration,Instant}};
 const PAGE:&str=include_str!("../web/index.html");
 static SERVICE_BUSY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static UPDATE_BUSY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 #[derive(Clone,Default)] struct Cpu { total:u64,idle:u64 }
 #[derive(Clone,Default)] struct Net { rx:u64,tx:u64 }
-#[derive(Clone)] struct Sample {sec:u64,cpu:f64,ram:f64,temp:Option<f64>,cpu_temp:Option<f64>,wifi_temp:Option<f64>}
+#[derive(Clone)] struct Sample {sec:u64,cpu:Option<f64>,ram:Option<f64>,temp:Option<f64>,cpu_temp:Option<f64>,wifi_temp:Option<f64>}
 #[derive(Clone)] struct NetSample {sec:u64,rx:f64,tx:f64}
 const NETWORK_POINTS:usize=150; // last five minutes at two-second intervals
 const HISTORY_POINTS:usize=1080; // 3 hours at one sample per 10 seconds
 #[derive(Clone)]
 struct ServiceAction {id:u64,name:String,verb:String,state:String,detail:String}
-struct State {service_action:Option<ServiceAction>,cpu:Cpu,core_ticks:Vec<(usize,Cpu)>,current_cores:Vec<(usize,f64)>,events:VecDeque<(u64,String)>,high_cpu:bool,high_ram:bool,pid_ticks:HashMap<u64,u64>,pid_usage:HashMap<u64,f64>,nets:HashMap<String,Net>,last:Instant,history_at:Instant,boot:Instant,history:VecDeque<Sample>,net_histories:HashMap<String,VecDeque<NetSample>>,current_cpu:f64,current_network:Vec<(String,f64,f64)>}
+struct State {device_cache:Arc<Mutex<devices::DeviceCache>>,service_action:Option<ServiceAction>,cpu:Option<Cpu>,core_ticks:Vec<(usize,Cpu)>,current_cores:Vec<(usize,Option<f64>)>,events:VecDeque<(u64,String)>,own_resources:health::OwnResources,alerts:health::Alerts,diagnostics:diagnostics::Diagnostics,disk_reading:DiskReading,disk_at:Instant,pid_ticks:HashMap<u64,u64>,pid_usage:HashMap<u64,f64>,nets:HashMap<String,Net>,last:Instant,history_at:Instant,boot:Instant,history:VecDeque<Sample>,net_histories:HashMap<String,VecDeque<NetSample>>,current_cpu:Option<f64>,cpu_quality:&'static str,current_network:Vec<(String,f64,f64)>}
 fn read(p:&str)->String {fs::read_to_string(p).unwrap_or_default()}
+// The fixture root is available only in debug builds and only for an
+// explicitly loopback-bound QA process. Production always reads kernel paths.
+fn telemetry_path(path:&str)->String{
+    if cfg!(debug_assertions)&&std::env::var("CUDY_MONITOR_BIND").ok().is_some_and(|v|v.starts_with("127.0.0.1:")){
+        if let Ok(root)=std::env::var("CUDY_MONITOR_TELEMETRY_FIXTURE"){
+            if root.starts_with('/'){return format!("{root}{path}")}
+        }
+    }
+    path.to_string()
+}
+fn telemetry_read(path:&str)->String{read(&telemetry_path(path))}
+
 fn platform()->&'static str {
     if std::path::Path::new("/etc/openwrt_release").exists() || read("/etc/os-release").contains("OpenWrt") {"OpenWrt"}
     else if read("/etc/os-release").contains("Keenetic") {"KeeneticOS"}
     else {"Linux / Entware"}
-}
-fn device_model()->String {
-    for path in ["/tmp/sysinfo/model","/proc/device-tree/model","/sys/firmware/devicetree/base/model"] {
-        let value=read(path);
-        let model=value.trim_matches(|c:char|c=='\0'||c.is_whitespace());
-        if !model.is_empty(){return model.chars().take(120).collect();}
-    }
-    "ARM64 router".into()
 }
 fn valid_iface(name:&str)->bool{
     !name.is_empty() && name.len()<=32 &&
@@ -55,11 +68,42 @@ fn default_wan_from_routes(source:&str)->(Option<String>,&'static str){
     }
 }
 fn default_wan()->(Option<String>,&'static str){
-    default_wan_from_routes(&read("/proc/net/route"))
+    let source=telemetry_read("/proc/net/route");
+    // Unreadable/invalid table is not evidence that a default route is absent.
+    let valid=source.lines().next().is_some_and(|line|line.split_whitespace().take(8).eq(["Iface","Destination","Gateway","Flags","RefCnt","Use","Metric","Mask"]));
+    if !valid||source.lines().skip(1).filter(|line|!line.trim().is_empty()).any(|line|{
+        let fields:Vec<_>=line.split_whitespace().take(8).collect();
+        fields.len()<8||!valid_iface(fields[0])||fields[1].len()!=8||fields[2].len()!=8||fields[7].len()!=8||u32::from_str_radix(fields[1],16).is_err()||u32::from_str_radix(fields[2],16).is_err()||u32::from_str_radix(fields[7],16).is_err()||u32::from_str_radix(fields[3],16).is_err()||fields[6].parse::<u64>().is_err()
+    }){return (None,"unavailable")}
+    default_wan_from_routes(&source)
 }
 fn num(s:&str)->u64{s.trim().parse().unwrap_or(0)}
 fn quoted(s:&str)->String {let mut v=String::from("\"");for c in s.chars(){match c {'"'=>v.push_str("\\\""),'\\'=>v.push_str("\\\\"),'\n'=>v.push_str("\\n"),'\r'=>v.push_str("\\r"),'\t'=>v.push_str("\\t"),c if c.is_control()=>{},c=>v.push(c)}}v.push('"');v}
-fn cpu()->Cpu {let line=read("/proc/stat");let vals:Vec<u64>=line.lines().next().unwrap_or("").split_whitespace().skip(1).take(10).map(num).collect();Cpu{total:vals.iter().sum(),idle:vals.get(3).copied().unwrap_or(0)+vals.get(4).copied().unwrap_or(0)}}
+fn json_number(v:Option<f64>)->String{v.filter(|n|n.is_finite()).map(|n|format!("{n:.2}")).unwrap_or_else(||"null".into())}
+fn json_integer(v:Option<u64>)->String{v.map(|n|n.to_string()).unwrap_or_else(||"null".into())}
+fn parse_cpu_ticks<'a>(fields:impl Iterator<Item=&'a str>)->Option<Cpu>{
+    // guest and guest_nice are already included in user/nice. Do not double-count.
+    let values:Vec<u64>=fields.take(8).map(str::parse::<u64>).collect::<Result<_,_>>().ok()?;
+    if values.len()<4{return None}
+    let total=values.iter().try_fold(0u64,|sum,n|sum.checked_add(*n))?;
+    let idle=values[3].checked_add(values.get(4).copied().unwrap_or(0))?;
+    Some(Cpu{total,idle})
+}
+fn cpu_from(source:&str)->(Option<Cpu>,&'static str){
+    if source.is_empty(){return (None,"unavailable")}
+    let Some(line)=source.lines().find(|line|line.split_whitespace().next()==Some("cpu")) else{return (None,"invalid")};
+    let value=parse_cpu_ticks(line.split_whitespace().skip(1));
+    let quality=if value.is_some(){"ok"}else{"invalid"};
+    (value,quality)
+}
+fn cpu()->Option<Cpu>{cpu_from(&telemetry_read("/proc/stat")).0}
+fn measured_cpu(old:Option<&Cpu>,new:Option<&Cpu>)->(Option<f64>,&'static str){
+    let (Some(old),Some(new))=(old,new) else{return (None,"warming")};
+    let (Some(dt),Some(di))=(new.total.checked_sub(old.total),new.idle.checked_sub(old.idle)) else{return (None,"invalid")};
+    if di>dt{return (None,"invalid")}
+    if dt==0{return (None,"warming")}
+    (Some(cpu_percent(dt,di)),"ok")
+}
 fn nets()->HashMap<String,Net>{let mut m=HashMap::new();for l in read("/proc/net/dev").lines().skip(2){if let Some((name,rest))=l.split_once(':'){let a:Vec<_>=rest.split_whitespace().collect();if a.len()>8 && name.trim()!="lo"{m.insert(name.trim().to_string(),Net{rx:num(a[0]),tx:num(a[8])});}}}m}
 // A driver restart, link reinitialization or counter rollover can lower RX/TX
 // counters. Never connect samples from different counter epochs in the chart.
@@ -89,17 +133,65 @@ fn htop_used_kib(source:&str)->Option<u64>{
     Some(total.saturating_sub(free).saturating_sub(buffers)
         .saturating_sub(cached).saturating_sub(reclaimable).saturating_add(shared).min(total))
 }
-fn mem_detail()->(u64,u64,u64,Option<f64>,Option<f64>){
-    let source=read("/proc/meminfo");
-    let total=mem_kib(&source,"MemTotal:").unwrap_or(0);
-    let available=mem_kib(&source,"MemAvailable:");
-    let used=available.map(|v|total.saturating_sub(v)).unwrap_or(0);
-    (total/1024,used/1024,mem_kib(&source,"Cached:").unwrap_or(0)/1024,
-        htop_used_kib(&source).map(|v|v as f64/1024.0),available.map(|v|v as f64/1024.0))
+struct MemoryReading {total:Option<u64>,used:Option<u64>,cached:Option<u64>,htop_used:Option<f64>,available:Option<f64>,percent:Option<f64>,quality:&'static str}
+fn memory_from(source:&str)->MemoryReading{
+    let total=mem_kib(source,"MemTotal:").filter(|n|*n>0);
+    let available=mem_kib(source,"MemAvailable:").filter(|n|total.is_some_and(|t|*n<=t));
+    let used=total.zip(available).map(|(t,a)|t-a);
+    let quality=if source.is_empty(){"unavailable"}else if total.is_none(){"invalid"}
+        else if available.is_none(){if source.lines().any(|l|l.starts_with("MemAvailable:")){"invalid"}else{"unavailable"}}else{"ok"};
+    MemoryReading{total:total.map(|n|n/1024),used:used.map(|n|n/1024),cached:mem_kib(source,"Cached:").map(|n|n/1024),
+        htop_used:total.and_then(|_|htop_used_kib(source)).map(|n|n as f64/1024.0),available:available.map(|n|n as f64/1024.0),
+        percent:used.zip(total).map(|(u,t)|100.0*u as f64/t as f64),quality}
 }
-fn mem()->(u64,u64,u64){let (total,used,cached,_,_)=mem_detail();(total,used,cached)}
-
-fn disk()->(u64,u64,String){if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1") { if let Ok(o)=Command::new("df").args(["-Pk","/overlay"]).output(){if o.status.success(){if let Some(l)=String::from_utf8_lossy(&o.stdout).lines().last(){let a:Vec<_>=l.split_whitespace().collect();if a.len()>=6{return (num(a[1])/1024,num(a[2])/1024,"/overlay".into())}}}} return (0,0,"/overlay unavailable".into());} if fs::metadata("/opt/etc").is_err(){return (0,0,"/opt not mounted".into());}for path in ["/opt"]{if let Ok(o)=Command::new("df").args(["-Pk",path]).output(){if o.status.success(){if let Some(l)=String::from_utf8_lossy(&o.stdout).lines().last(){let a:Vec<_>=l.split_whitespace().collect();if a.len()>=6{return (num(a[1])/1024,num(a[2])/1024,path.to_string())}}}}}(0,0,"unknown".into())}
+fn mem_detail()->MemoryReading{memory_from(&telemetry_read("/proc/meminfo"))}
+// Disk usage is sampled at most every 10 seconds, with a bounded df child.
+#[derive(Clone)]
+struct DiskReading {total:Option<u64>,used:Option<u64>,path:&'static str,quality:&'static str,percent:Option<f64>}
+fn disk_from(source:&str,path:&'static str)->DiskReading{
+    let invalid=|quality|DiskReading{total:None,used:None,path,quality,percent:None};
+    let Some(line)=source.lines().last() else{return invalid("unavailable")};
+    let a:Vec<_>=line.split_whitespace().collect();
+    if a.len()<6{return invalid("invalid")}
+    let (Ok(total),Ok(used))=(a[1].parse::<u64>(),a[2].parse::<u64>()) else{return invalid("invalid")};
+    if total==0||used>total{return invalid("invalid")}
+    DiskReading{total:Some(total/1024),used:Some(used/1024),path,quality:"ok",percent:Some(100.0*used as f64/total as f64)}
+}
+fn disk()->DiskReading{
+    let path=if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1")||platform()=="OpenWrt"{"/overlay"}else{"/opt"};
+    let unavailable=||DiskReading{total:None,used:None,path,quality:"unavailable",percent:None};
+    let fixture=telemetry_path("/proc/monitor-df");
+    if fixture!="/proc/monitor-df"{return disk_from(&read(&fixture),path)}
+    if path=="/opt"&&fs::metadata("/opt/etc").is_err(){return unavailable()}
+    let Ok(mut child)=Command::new("df").args(["-Pk",path]).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else{return unavailable()};
+    let deadline=Instant::now()+Duration::from_millis(750);
+    loop {match child.try_wait(){
+        Ok(Some(status))=>{
+            if !status.success(){return unavailable()}
+            let mut out=String::new();
+            if child.stdout.take().and_then(|pipe|pipe.take(8192).read_to_string(&mut out).ok()).is_none(){return unavailable()}
+            return disk_from(&out,path)
+        }
+        Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(25)),
+        _=>{let _=child.kill();let _=child.wait();return unavailable()}
+    }}
+}
+fn disk_metric_source(path:&str)->&'static str{if path=="/overlay"{"df -Pk /overlay"}else{"df -Pk /opt"}}
+fn own_ticks()->(Option<u64>,&'static str){health::self_ticks(&telemetry_read("/proc/self/stat"))}
+fn own_rss()->(Option<f64>,&'static str){
+    let source=telemetry_read("/proc/self/status");
+    let value=mem_kib(&source,"VmRSS:").map(|n|n as f64/1024.0);
+    let quality=if value.is_some(){"ok"}else if source.lines().any(|l|l.starts_with("VmRSS:")){"invalid"}else{"unavailable"};
+    (value,quality)
+}
+fn own_binary()->(Option<u64>,&'static str){
+    match fs::metadata(telemetry_path("/proc/self/exe")){
+        Ok(meta) if meta.is_file()=>(Some(meta.len()),"ok"),
+        Ok(_)=>(None,"invalid"),
+        Err(_)=>(None,"unavailable")
+    }
+}
 fn valid_millidegrees(v:i64)->bool{(1000..=150000).contains(&v)}
 fn rci_radio_temps(body:&[u8])->Vec<(String,f64)>{
  let Ok(value)=serde_json::from_slice::<serde_json::Value>(body) else{return Vec::new()};
@@ -111,7 +203,7 @@ fn rci_radio_temps(body:&[u8])->Vec<(String,f64)>{
  }).collect()
 }
 fn keenetic_radio_temps()->Vec<(String,f64)>{
- if platform()=="OpenWrt"{return Vec::new()}
+ if platform()=="OpenWrt"||std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){return Vec::new()}
  // Fixed loopback endpoint, no redirects, proxies, credentials or writes.
  let Ok(o)=Command::new("curl").args(["-q","--noproxy","*","-fsS","--connect-timeout","1","--max-time","3","http://127.0.0.1:79/rci/show/interface"]).output() else{return Vec::new()};
  if !o.status.success() || o.stdout.len()>524288{return Vec::new()}
@@ -125,51 +217,71 @@ fn keenetic_radio_fixture(){
  assert!(rci_radio_temps(b"invalid").is_empty());
  assert!(rci_radio_temps(br#"{"WifiMaster0":{"temperature":null}}"#).is_empty());
 }
-fn temps()->Vec<(String,f64)>{
+fn scan_sysfs_temps(thermal:&str,hwmon:&str)->(Vec<(String,f64)>,usize){
  let mut out=Vec::new();
- // Thermal zones and hwmon both expose millidegrees Celsius on Linux.
- for (root,prefix,kind) in [("/sys/class/thermal","thermal_zone","thermal"),("/sys/class/hwmon","hwmon","hwmon")] {
+ let mut rejected=0;
+ let mut seen=std::collections::HashSet::new();
+ // Canonical files (not equal readings or labels) identify exact aliases.
+ // Keep canonical paths internal; display only kernel names and class indices.
+ let mut sample=|path:std::path::PathBuf,title:String|{
+  let identity=fs::canonicalize(&path).unwrap_or_else(|_|path.clone());
+  if seen.contains(&identity){return}
+  match fs::read_to_string(&path).ok().and_then(|raw|raw.trim().parse::<i64>().ok()) {
+   Some(v) if valid_millidegrees(v)=>{seen.insert(identity);out.push((title,v as f64/1000.));}
+   _=>rejected+=1,
+  }
+ };
+ // Thermal zones are preferred when a sysfs file is also exposed by hwmon.
+ // Both classes expose millidegrees Celsius on Linux.
+ for (root,prefix,kind) in [(thermal,"thermal_zone","thermal"),(hwmon,"hwmon","hwmon")] {
   if let Ok(entries)=fs::read_dir(root) {
-   let mut entries:Vec<_>=entries.flatten().filter(|e|e.file_name().to_string_lossy().starts_with(prefix)).collect();
+   let mut entries:Vec<_>=entries.flatten().filter(|e|{
+    let n=e.file_name();let n=n.to_string_lossy();
+    n.strip_prefix(prefix).is_some_and(|suffix|!suffix.is_empty()&&suffix.bytes().all(|b|b.is_ascii_digit()))
+   }).collect();
    entries.sort_by_key(|e|e.file_name());
    for entry in entries {
     let p=entry.path();
+    let id=entry.file_name().to_string_lossy().into_owned();
     if kind=="thermal" {
-     if let Ok(raw)=fs::read_to_string(p.join("temp")) {
-      if let Ok(v)=raw.trim().parse::<i64>() {
-       if valid_millidegrees(v) {
-        let name=fs::read_to_string(p.join("type")).unwrap_or_default();
-        out.push((format!("thermal:{}",name.trim()),v as f64/1000.));
-       }
-      }
-     }
+     let name=fs::read_to_string(p.join("type")).unwrap_or_default();
+     let title=if name.trim().is_empty(){format!("thermal:{id}")}else{format!("thermal:{}",name.trim())};
+     sample(p.join("temp"),title);
     } else if let Ok(files)=fs::read_dir(&p) {
-     let name=fs::read_to_string(p.join("name")).unwrap_or_else(|_|entry.file_name().to_string_lossy().into_owned());
+     let name=fs::read_to_string(p.join("name")).unwrap_or_default();
      let mut files:Vec<_>=files.flatten().collect();
      files.sort_by_key(|e|e.file_name());
      for file in files {
-      let fname=file.file_name().to_string_lossy().to_string();
-      if !fname.starts_with("temp") || !fname.ends_with("_input") || !fname[4..fname.len()-6].bytes().all(|b|b.is_ascii_digit()) {continue}
-      if let Ok(raw)=fs::read_to_string(file.path()) {
-       if let Ok(v)=raw.trim().parse::<i64>() {
-        if !valid_millidegrees(v) {continue}
-        let key=&fname[..fname.len()-6];
-        let label=fs::read_to_string(p.join(format!("{key}_label"))).unwrap_or_default();
-        let title=if label.trim().is_empty(){format!("hwmon:{}:{}",name.trim(),key)}else{format!("hwmon:{}:{}",name.trim(),label.trim())};
-        out.push((title,v as f64/1000.));
-       }
-      }
+      let fname=file.file_name().to_string_lossy().into_owned();
+      let Some(digits)=fname.strip_prefix("temp").and_then(|v|v.strip_suffix("_input")) else{continue};
+      if digits.is_empty()||!digits.bytes().all(|b|b.is_ascii_digit()){continue}
+      let key=format!("temp{digits}");
+      let label=fs::read_to_string(p.join(format!("{key}_label"))).unwrap_or_default();
+      let name=if name.trim().is_empty(){id.as_str()}else{name.trim()};
+      let label=if label.trim().is_empty(){key.as_str()}else{label.trim()};
+      // Class index/channel disambiguates distinct files with the same label.
+      let title=format!("hwmon:{name}:{label} [{id}:{key}]");
+      sample(file.path(),title);
      }
     }
    }
   }
  }
+ (out,rejected)
+}
+fn scan_temps()->(Vec<(String,f64)>,usize){
+ let (mut out,rejected)=scan_sysfs_temps(&telemetry_path("/sys/class/thermal"),&telemetry_path("/sys/class/hwmon"));
  // Preserve distinct source identities; equal readings do not prove duplication.
  let radio=keenetic_radio_temps();
  out.truncate(32usize.saturating_sub(radio.len()));
  out.extend(radio);
- out.truncate(32);out
+ out.truncate(32);(out,rejected)
 }
+fn temps()->Vec<(String,f64)>{scan_temps().0}
+fn temperature_quality(readings:&[(String,f64)],rejected:usize)->&'static str{
+ if readings.is_empty(){if rejected>0{"invalid"}else{"unavailable"}}else if rejected>0{"partial"}else{"ok"}
+}
+fn sample_quality(quality:&'static str,age:u64)->&'static str{if age>6{"stale"}else{quality}}
 fn sensor_role(name:&str)->Option<&'static str>{
  let n=name.to_ascii_lowercase();
  // Do not infer Wi-Fi from generic MediaTek SoC names or a numeric hwmon index.
@@ -188,7 +300,17 @@ fn sensor_roles(readings:&[(String,f64)])->(Option<f64>,Option<f64>){
  }
  (cpu,wifi)
 }
-fn procs()->Vec<(String,u64,u64)>{let mut p=Vec::new();if let Ok(it)=fs::read_dir("/proc"){for e in it.flatten(){let id=e.file_name().to_string_lossy().to_string();if !id.bytes().all(|x|x.is_ascii_digit()){continue}let n=read(&format!("/proc/{id}/comm"));if n.is_empty(){continue}let status=read(&format!("/proc/{id}/status"));let kb=status.lines().find(|l|l.starts_with("VmRSS:")).and_then(|l|l.split_whitespace().nth(1)).map(num).unwrap_or(0);p.push((n.trim().to_string(),num(&id),kb/1024));}}p.sort_by(|a,b|b.2.cmp(&a.2));p.truncate(32);p}
+fn procs()->Vec<(String,u64,Option<u64>)>{
+    let mut p=Vec::new();
+    if let Ok(it)=fs::read_dir("/proc"){for e in it.flatten(){
+        let id=e.file_name().to_string_lossy().to_string();let Ok(pid)=id.parse::<u64>() else{continue};
+        let n=read(&format!("/proc/{id}/comm"));if n.is_empty(){continue}
+        let status=read(&format!("/proc/{id}/status"));
+        let kb=mem_kib(&status,"VmRSS:").map(|v|v/1024);
+        p.push((n.trim().to_string(),pid,kb));
+    }}
+    p.sort_by(|a,b|b.2.cmp(&a.2));p.truncate(32);p
+}
 fn pid_ticks()->HashMap<u64,u64>{
  let mut out=HashMap::new();
  if let Ok(entries)=fs::read_dir("/proc"){for e in entries.flatten(){
@@ -197,7 +319,7 @@ fn pid_ticks()->HashMap<u64,u64>{
    let stat=read(&format!("/proc/{pid}/stat"));
    if let Some((_,tail))=stat.rsplit_once(')'){
     let values:Vec<_>=tail.split_whitespace().collect();
-    if values.len()>12 {out.insert(pid,num(values[11])+num(values[12]));}
+    if values.len()>12 {if let (Ok(u),Ok(k))=(values[11].parse::<u64>(),values[12].parse::<u64>()){if let Some(total)=u.checked_add(k){out.insert(pid,total);}}}
    }
   }
  }}
@@ -222,33 +344,46 @@ fn select_history_interfaces(mut available:Vec<(String,f64,f64)>,wan:Option<&str
 }
 fn sample(state:&Arc<Mutex<State>>){
     let now=Instant::now();
-    let nc=cpu();
+    let (nc,source_quality)=cpu_from(&telemetry_read("/proc/stat"));
     let ticks=core_ticks();
     let pid_now=pid_ticks();
     let nn=nets();
     // Collect filesystem-backed metrics BEFORE taking the state mutex.
     // API handlers also acquire this lock; slow sysfs/proc reads must not
     // stall dashboard responses while the sampler is running.
-    let need_temp={
+    let (need_temp,need_disk,device_cache)={
         let s=state.lock().unwrap_or_else(|e|e.into_inner());
-        now.duration_since(s.history_at)>=Duration::from_secs(10)
+        (now.duration_since(s.history_at)>=Duration::from_secs(10),s.alerts.disk_due(now.duration_since(s.boot).as_secs()),s.device_cache.clone())
     };
-    let (mem_total,mem_used,_)=mem();
+    // Free idle private observations without ever waiting on the inventory lock.
+    if let Ok(mut cache)=device_cache.try_lock(){cache.expire_idle();}
+    if let Some(registry)=LOCAL_ACTION_REGISTRY.get(){if let Ok(mut registry)=registry.try_lock(){registry.expire(now);}}
+    let memory=mem_detail();
+    let own_tick=own_ticks();let own_mem=own_rss();let own_disk=own_binary();
+    let new_disk=if need_disk{Some(disk())}else{None};
     let history_readings:Vec<(String,f64)>=if need_temp {temps().into_iter().collect()}else{Vec::new()};
     let history_temp=history_readings.first().map(|(_,v)|*v);
     let (cpu_temp,wifi_temp)=sensor_roles(&history_readings);
     let (route_wan,_)=default_wan();
     let mut s=state.lock().unwrap_or_else(|e|e.into_inner());
-    let dt=nc.total.saturating_sub(s.cpu.total);
-    let di=nc.idle.saturating_sub(s.cpu.idle);
+    let dt=nc.as_ref().zip(s.cpu.as_ref()).and_then(|(new,old)|new.total.checked_sub(old.total));
     let secs=now.duration_since(s.last).as_secs_f64().max(0.2);
-    s.current_cpu=cpu_percent(dt,di);
-    s.pid_usage=pid_now.iter().map(|(pid,total)|{
-        let delta=s.pid_ticks.get(pid).map(|old|total.saturating_sub(*old)).unwrap_or(0);
-        (*pid,if dt>0{(100.0*delta as f64/dt as f64).min(100.0)}else{0.0})
+    let (value,quality)=measured_cpu(s.cpu.as_ref(),nc.as_ref());
+    s.current_cpu=value;
+    s.cpu_quality=if source_quality=="ok"{quality}else{source_quality};
+    let system_quality=s.cpu_quality;
+    s.own_resources.update(own_tick,dt,system_quality,own_mem,own_disk);
+    s.pid_usage=pid_now.iter().filter_map(|(pid,total)|{
+        let delta=total.checked_sub(*s.pid_ticks.get(pid)?)?;
+        let dt=dt.filter(|v|*v>0)?;
+        if s.current_cpu.is_none(){return None}
+        Some((*pid,(100.0*delta as f64/dt as f64).min(100.0)))
     }).collect();
     s.pid_ticks=pid_now;
-    s.current_cores=ticks.iter().map(|(idx,t)|{let v=s.core_ticks.iter().find(|(i,_)|i==idx).map(|(_,old)|cpu_percent(t.total.saturating_sub(old.total),t.idle.saturating_sub(old.idle))).unwrap_or(0.0);(*idx,v)}).collect();
+    s.current_cores=ticks.iter().map(|(idx,t)|{
+        let old=s.core_ticks.iter().find(|(i,_)|i==idx).map(|(_,old)|old);
+        (*idx,measured_cpu(old,Some(t)).0)
+    }).collect();
     s.core_ticks=ticks;
     // Detect a new counter epoch for an interface before adding new points.
     // Clear only that interface's old history: unrelated WAN/LAN traces remain.
@@ -263,21 +398,29 @@ fn sample(state:&Arc<Mutex<State>>){
     }
     if now.duration_since(s.history_at)>=Duration::from_secs(10) {
         // Reuse metrics collected outside the mutex; no USB writes.
-        let ram=if mem_total>0 {100.0*mem_used as f64/mem_total as f64}else{0.0};
+        let ram=memory.percent;
         let point=Sample{sec:now.duration_since(s.boot).as_secs(),cpu:s.current_cpu,ram,temp:history_temp,cpu_temp,wifi_temp};
         if s.history.len()==HISTORY_POINTS{s.history.pop_front();}
         s.history.push_back(point);
         s.history_at=now;
     }
-    // Operational events are bounded and kept in RAM, never on USB.
-    let ram_pct=if mem_total>0{100.0*mem_used as f64/mem_total as f64}else{0.0};
-    let cpu_hot=s.current_cpu>=90.0;
-    let ram_hot=ram_pct>=90.0;
-    let mut notes=Vec::new();
-    if cpu_hot!=s.high_cpu {notes.push(if cpu_hot{"Высокая нагрузка CPU"}else{"Нагрузка CPU восстановилась"});}
-    if ram_hot!=s.high_ram {notes.push(if ram_hot{"Высокое использование RAM"}else{"Использование RAM восстановилось"});}
-    s.high_cpu=cpu_hot;s.high_ram=ram_hot;
-    let event_sec=now.duration_since(s.boot).as_secs();for note in notes {if s.events.len()>=80{s.events.pop_front();}s.events.push_back((event_sec,note.to_string()));}
+    // One slot per confirmed resource incident; no assumed DNS/WAN/log failure.
+    let event_sec=now.duration_since(s.boot).as_secs();
+    let disk_observation=new_disk.as_ref().map(|d|(d.percent,d.quality,disk_metric_source(d.path)));
+    if let Some(disk)=new_disk{s.disk_reading=disk;s.disk_at=now;}
+    let current_cpu=(s.current_cpu,s.cpu_quality);
+    let transitions=s.alerts.observe(event_sec,current_cpu,(memory.percent,memory.quality),disk_observation);
+    let messages=[
+        ("Высокая нагрузка CPU","Нагрузка CPU восстановилась"),
+        ("Высокое использование RAM","Использование RAM восстановилось"),
+        ("Мало места на накопителе","Использование накопителя восстановилось")
+    ];
+    for (i,transition) in transitions.iter().enumerate(){
+        if let Some(t)=transition{
+            if s.events.len()>=80{s.events.pop_front();}
+            s.events.push_back((event_sec,if *t=="active"{messages[i].0}else{messages[i].1}.to_string()));
+        }
+    }
     // Auto-discover OpenWrt/Keenetic network devices with bounded RAM use.
     let tracked=select_history_interfaces(s.current_network.clone(),route_wan.as_deref());
     let allowed:std::collections::HashSet<_>=tracked.iter().map(|x|x.0.clone()).collect();
@@ -301,7 +444,7 @@ fn history_json(state:&Arc<Mutex<State>>)->String {
         let t=p.temp.map(|t|format!("{t:.1}")).unwrap_or_else(||"null".into());
         let cpu_t=p.cpu_temp.map(|t|format!("{t:.1}")).unwrap_or_else(||"null".into());
         let wifi_t=p.wifi_temp.map(|t|format!("{t:.1}")).unwrap_or_else(||"null".into());
-        out.push_str(&format!("[{},{:.1},{:.1},{},{},{}]",p.sec,p.cpu,p.ram,t,cpu_t,wifi_t));
+        out.push_str(&format!("[{},{},{},{},{},{}]",p.sec,json_number(p.cpu),json_number(p.ram),t,cpu_t,wifi_t));
     }
     out.push_str("]}");
     out
@@ -316,25 +459,23 @@ fn network_history_json(state:&Arc<Mutex<State>>,iface:&str)->String{
     out.push_str("]}");out
 }
 fn core_ticks()->Vec<(usize,Cpu)>{
-    let text=read("/proc/stat");let mut out=Vec::new();
+    let text=telemetry_read("/proc/stat");let mut out=Vec::new();
     for line in text.lines(){
         let mut it=line.split_whitespace();let key=it.next().unwrap_or("");
         if let Some(index)=key.strip_prefix("cpu").and_then(|x|x.parse::<usize>().ok()){
-            let v:Vec<u64>=it.take(10).map(num).collect();
-            let total=v.iter().sum();let idle=v.get(3).copied().unwrap_or(0)+v.get(4).copied().unwrap_or(0);
-            out.push((index,Cpu{total,idle}));
+            if let Some(value)=parse_cpu_ticks(it){out.push((index,value));}
         }
     }
     out.truncate(16);out
 }
-fn cpu_clock_mhz()->u64{
+fn cpu_clock_mhz()->Option<u64>{
  for path in ["/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq","/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq"]{
-  let khz=num(&read(path));if khz>0{return khz/1000;}
+  let khz=num(&read(path));if khz>0{return Some(khz/1000);}
  }
- 0
+ None
 }
-fn connections()->(u64,u64){
-    (num(&read("/proc/sys/net/netfilter/nf_conntrack_count")),num(&read("/proc/sys/net/netfilter/nf_conntrack_max")))
+fn connections()->(Option<u64>,Option<u64>){
+    (telemetry_read("/proc/sys/net/netfilter/nf_conntrack_count").trim().parse().ok(),telemetry_read("/proc/sys/net/netfilter/nf_conntrack_max").trim().parse::<u64>().ok().filter(|n|*n>0))
 }
 fn logs_json(state:&Arc<Mutex<State>>)->String{
     let events={let s=state.lock().unwrap_or_else(|e|e.into_inner());s.events.iter().cloned().collect::<Vec<_>>()};
@@ -503,26 +644,6 @@ fn diagnostics_json(source:&str,include_cli_sessions:bool)->String{
     }
     out.push_str("]}");out
 }
-fn own_rss_mb()->f64{
-    read("/proc/self/status").lines()
-        .find(|l|l.starts_with("VmRSS:"))
-        .and_then(|l|l.split_whitespace().nth(1))
-        .map(num).unwrap_or(0) as f64 / 1024.0
-}
-fn service_pids(name:&str)->Vec<u32>{
-    let expected=match name{"D2K"=>"d2kd","DoQ"=>"doqd",_=>return Vec::new()};
-    let mut pids=Vec::new();
-    if let Ok(entries)=fs::read_dir("/proc"){
-        for entry in entries.flatten(){
-            let id=entry.file_name().to_string_lossy().to_string();
-            if let Ok(pid)=id.parse::<u32>(){
-                if read(&format!("/proc/{pid}/comm")).trim()==expected{pids.push(pid);}
-            }
-        }
-    }
-    pids.sort_unstable();pids
-}
-fn service_running(name:&str)->bool{!service_pids(name).is_empty()}
 // Linux /proc/<pid>/stat starttime is field 22 in USER_HZ clock ticks.
 // Read only metrics for known services, never process arguments or secrets.
 fn service_pid_age(stat:&str,boot_uptime:f64)->Option<u64>{
@@ -534,20 +655,21 @@ fn service_pid_age(stat:&str,boot_uptime:f64)->Option<u64>{
     if start>boot_uptime{return None}
     Some((boot_uptime-start).floor() as u64)
 }
-fn service_metrics(pids:&[u32],pid_load:&HashMap<u64,f64>,boot_uptime:f64)->(f64,f64,Option<u64>){
-    if pids.is_empty(){return(0.0,0.0,None)}
-    let mut rss_kb=0u64;
-    let mut cpu=0.0;
-    let mut oldest=None;
-    for pid in pids.iter().take(32){
+fn service_metrics(pids:&[u32],pid_load:&HashMap<u64,f64>,boot_uptime:f64)->(Option<f64>,Option<f64>,Option<u64>){
+    if pids.is_empty(){return(Some(0.0),Some(0.0),None)}
+    let mut rss_kb=Some(0u64);
+    let mut cpu=Some(0.0);
+    let mut oldest=None;let mut age_complete=true;
+    if pids.len()>32{return (None,None,None)}
+    for pid in pids {
         let status=read(&format!("/proc/{pid}/status"));
-        rss_kb=rss_kb.saturating_add(mem_kib(&status,"VmRSS:").unwrap_or(0));
-        cpu+=pid_load.get(&(*pid as u64)).copied().unwrap_or(0.0);
+        rss_kb=rss_kb.zip(mem_kib(&status,"VmRSS:")).and_then(|(a,b)|a.checked_add(b));
+        cpu=cpu.zip(pid_load.get(&(*pid as u64)).copied()).map(|(a,b)|a+b);
         if let Some(age)=service_pid_age(&read(&format!("/proc/{pid}/stat")),boot_uptime){
             oldest=Some(oldest.map_or(age,|old:u64|old.max(age)));
-        }
+        }else{age_complete=false;}
     }
-    (rss_kb as f64/1024.0,cpu.min(100.0),oldest)
+    (rss_kb.map(|n|n as f64/1024.0),cpu.map(|n:f64|n.min(100.0)),if age_complete{oldest}else{None})
 }
 fn service_restarted(before:&[u32],after:&[u32])->bool{
     !after.is_empty() && (before.is_empty() ||
@@ -572,27 +694,28 @@ const SERVICE_LIMIT:usize=64;
 #[derive(Clone)]
 struct ServiceInfo{
     id:String,name:String,desc:String,category:&'static str,manager:&'static str,
-    script:String,running:bool,enabled:bool,daemon:bool,protected:bool,pids:Vec<u32>
+    script:String,running:bool,enabled:bool,enabled_known:bool,daemon:bool,status_known:bool,protected:bool,pids:Vec<u32>
 }
 fn service_manager()->&'static str{
-    if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){"openwrt"}
-    else if std::path::Path::new("/opt/etc/init.d").is_dir(){"entware"}
-    else if std::path::Path::new("/etc/openwrt_release").exists(){"openwrt"}
+    if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1")||platform()=="OpenWrt"{"openwrt"}
+    else if std::path::Path::new("/opt/etc/init.d").is_dir()||platform()=="KeeneticOS"{"entware"}
     else{"none"}
 }
 // The directory can be redirected only by an absolute path that exists, which
 // keeps the panel usable in tests without weakening production discovery.
 fn service_dir(manager:&str)->Option<String>{
     if let Ok(custom)=std::env::var("CUDY_MONITOR_SERVICE_DIR"){
-        if custom.starts_with('/') && std::path::Path::new(&custom).is_dir(){return Some(custom)}
+        if custom.starts_with('/'){return Some(custom)}
     }
     match manager{"entware"=>Some("/opt/etc/init.d".into()),"openwrt"=>Some("/etc/init.d".into()),_=>None}
 }
 // S99cudy-monitor -> cudy-monitor, S00kmod_config -> kmod_config, K10foo -> foo.
 fn service_slug(file_name:&str)->String{
-    let trimmed=file_name.trim_start_matches(|c:char|c=='S'||c=='K'||c.is_ascii_digit());
-    let slug=trimmed.trim_start_matches(|c:char|c=='-'||c=='_');
-    if slug.is_empty(){file_name.to_lowercase()}else{slug.to_lowercase()}
+    let prefix=file_name.as_bytes();
+    let base=if matches!(prefix.first(),Some(b'S'|b'K'))&&prefix.get(1).map(|c|c.is_ascii_digit()).unwrap_or(false){
+        file_name[1..].trim_start_matches(|c:char|c.is_ascii_digit()).trim_start_matches(|c|c=='-'||c=='_')
+    }else{file_name};
+    if base.is_empty(){file_name.to_lowercase()}else{base.to_lowercase()}
 }
 // Read one shell assignment from the init script header without executing it.
 fn service_field(text:&str,key:&str)->Option<String>{
@@ -610,7 +733,13 @@ fn service_field(text:&str,key:&str)->Option<String>{
 // d2k runs four daemons (d2kd, d2kc, d2ktg, d2kpanel); shell helpers are
 // short-lived and are deliberately not counted.
 fn service_process_aliases(slug:&str)->&'static [&'static str]{
-    match slug{"d2k"=>&["d2kd","d2kc","d2ktg","d2kpanel"],"dropbear"=>&["dropbear"],_=>&[]}
+    match slug{
+        "d2k"=>&["d2kd","d2kc","d2ktg","d2kpanel"],"dropbear"=>&["dropbear"],
+        "doqd"|"doq"=>&["doqd"],"doq-web"=>&["doq-web"],
+        "cudy-monitor"|"cudy-monitor-pro"=>&["cudy-monitor-pro"],
+        "dnsmasq"=>&["dnsmasq"],"odhcpd"=>&["odhcpd"],"network"=>&["netifd"],
+        _=>&[],
+    }
 }
 fn process_candidates(procs:Option<String>,slug:&str)->Vec<String>{
     let mut out=Vec::new();
@@ -628,27 +757,39 @@ fn process_candidates(procs:Option<String>,slug:&str)->Vec<String>{
     }
     out
 }
-// /proc/<pid>/comm is truncated to 15 bytes, so the command line basename is
-// used as the authoritative name and comm only as a fallback.
-fn pids_for_candidates(candidates:&[String])->Vec<u32>{
-    if candidates.is_empty(){return Vec::new()}
-    let mut pids=Vec::new();
-    if let Ok(entries)=fs::read_dir("/proc"){
-        for entry in entries.flatten(){
-            let id=entry.file_name().to_string_lossy().to_string();
-            let Ok(pid)=id.parse::<u32>() else{continue};
-            let cmdline=read(&format!("/proc/{pid}/cmdline"));
-            let first=cmdline.split('\0').next().unwrap_or("");
-            let base=first.rsplit('/').next().unwrap_or("");
-            if candidates.iter().any(|name|name==base){pids.push(pid);continue}
-            let comm=read(&format!("/proc/{pid}/comm"));
-            let comm=comm.trim();
-            if comm.is_empty(){continue}
-            if candidates.iter().any(|name|name==comm||(comm.len()>=15&&name.starts_with(comm))){
-                pids.push(pid);
-            }
-        }
+// Read the process inventory once per discovery, rather than rescanning /proc
+// once for each service. Exact comm or argv[0] basename only; never compare a
+// truncated prefix or expose command arguments. A disappearing PID is normal.
+struct ServiceProcesses { items:Vec<(u32,String,String)>, complete:bool }
+fn service_processes_in(root:&str)->ServiceProcesses{
+    let mut snapshot=ServiceProcesses{items:Vec::new(),complete:true};
+    let Ok(entries)=fs::read_dir(root) else{snapshot.complete=false;return snapshot};
+    for entry in entries{
+        let Ok(entry)=entry else{snapshot.complete=false;continue};
+        let id=entry.file_name().to_string_lossy().to_string();
+        let Ok(pid)=id.parse::<u32>() else{continue};
+        let path=entry.path();
+        let comm=fs::read_to_string(path.join("comm")).ok().map(|s|s.trim().to_string());
+        // Bound the read and prefer the basename of the first field only.
+        let command=fs::File::open(path.join("cmdline")).ok().and_then(|f|{
+            let mut first=Vec::new();
+            f.take(4096).read_to_end(&mut first).ok()?;
+            if first.is_empty(){return Some(String::new())}
+            let end=first.iter().position(|b|*b==0)?;
+            let first=std::str::from_utf8(&first[..end]).ok()?;
+            Some(first.rsplit('/').next().unwrap_or("").to_string())
+        });
+        // A live inaccessible entry means that negative process evidence is
+        // incomplete. Exited entries are an expected race and not an error.
+        if (comm.is_none()||command.is_none())&&path.exists(){snapshot.complete=false;}
+        snapshot.items.push((pid,comm.unwrap_or_default(),command.unwrap_or_default()));
     }
+    snapshot
+}
+fn pids_for_candidates_in(candidates:&[String],snapshot:&ServiceProcesses)->Vec<u32>{
+    let mut pids:Vec<u32>=snapshot.items.iter().filter(|(_,comm,base)|{
+        candidates.iter().any(|name|name==base||(!comm.is_empty()&&comm.len()<15&&name==comm))
+    }).map(|(pid,_,_)|*pid).collect();
     pids.sort_unstable();pids.dedup();pids
 }
 fn service_category(slug:&str,desc:&str)->&'static str{
@@ -664,102 +805,140 @@ fn service_category(slug:&str,desc:&str)->&'static str{
 }
 // Services the panel must never stop by itself: itself, SSH access, the DNS
 // resolver. Bulk actions skip them and report what was skipped.
-fn service_protected(slug:&str)->bool{matches!(slug,"cudy-monitor"|"dropbear"|"doqd")}
-fn openwrt_enabled(slug:&str)->bool{
-    let Ok(entries)=fs::read_dir("/etc/rc.d") else{return false};
-    for entry in entries.flatten(){
+fn service_protected(slug:&str)->bool{matches!(slug,"cudy-monitor"|"cudy-monitor-pro"|"dropbear"|"doqd"|"doq"|"doq-web"|"network"|"dnsmasq"|"odhcpd"|"firewall")}
+struct ServiceDiscovery { manager:&'static str, scan_status:&'static str, services:Vec<ServiceInfo> }
+fn openwrt_enabled_in(dir:&str)->Option<Vec<String>>{
+    let mut enabled=Vec::new();
+    for entry in fs::read_dir(dir).ok()?{
+        let entry=entry.ok()?;
         let name=entry.file_name().to_string_lossy().to_string();
-        if let Some(rest)=name.strip_prefix('S'){
-            if rest.trim_start_matches(|c:char|c.is_ascii_digit())==slug{return true}
+        if name.starts_with('S')&&name.as_bytes().get(1).map(|c|c.is_ascii_digit()).unwrap_or(false){
+            if entry.path().exists(){enabled.push(name[1..].trim_start_matches(|c:char|c.is_ascii_digit()).to_string());}
         }
     }
-    false
+    Some(enabled)
 }
-fn discover_services_in(dir:&str,manager:&'static str)->Vec<ServiceInfo>{
-    let Ok(entries)=fs::read_dir(dir) else{return Vec::new()};
-    let mut names:Vec<String>=entries.flatten()
-        .filter_map(|e|e.file_name().to_str().map(|s|s.to_string()))
-        .filter(|name|name.starts_with('S'))
-        .collect();
+fn valid_service_script_name(name:&str,manager:&str)->bool{
+    if name.is_empty()||name.len()>80||!name.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')){return false}
+    match manager{
+        "entware"=>name.starts_with('S')&&name.as_bytes().get(1).map(|c|c.is_ascii_digit()).unwrap_or(false)&&service_slug(name)!=name.to_lowercase(),
+        "openwrt"=>true,
+        _=>false,
+    }
+}
+fn service_display_name(slug:&str,procs:&Option<String>)->String{
+    match slug{
+        "d2k"=>"D2K".into(),"doq"|"doqd"=>"DoQ".into(),"doq-web"=>"DoQ Panel".into(),
+        "keenkit"=>"KeenKit".into(),"cudy-monitor"|"cudy-monitor-pro"=>"Monitor Pro".into(),
+        _=>procs.as_deref().and_then(|s|s.split_whitespace().next()).unwrap_or(slug).to_string(),
+    }
+}
+fn service_state(s:&ServiceInfo)->&'static str{
+    if s.running{"running"}
+    else if !s.status_known{"unknown"}
+    else if !s.daemon{"oneshot"}
+    // Autostart describes configuration, not that a failed start occurred.
+    else{"stopped"}
+}
+fn service_can_confirm(s:&ServiceInfo)->bool{s.status_known&&s.daemon}
+fn discover_services_from(dir:&str,manager:&'static str,proc_root:&str,rc_dir:&str)->ServiceDiscovery{
+    let mut result=ServiceDiscovery{manager,scan_status:"complete",services:Vec::new()};
+    if !matches!(manager,"entware"|"openwrt"){result.scan_status="unsupported";return result}
+    let Ok(entries)=fs::read_dir(dir) else{result.scan_status="unavailable";return result};
+    let mut names=Vec::new();
+    for entry in entries{
+        let Ok(entry)=entry else{result.scan_status="partial";continue};
+        let Some(name)=entry.file_name().to_str().map(str::to_string) else{result.scan_status="partial";continue};
+        if valid_service_script_name(&name,manager){names.push(name)}
+    }
     names.sort();
-    let mut out=Vec::new();
+    if names.len()>SERVICE_LIMIT{result.scan_status="partial";}
+    let processes=service_processes_in(proc_root);
+    let enabled_units=if manager=="openwrt"{openwrt_enabled_in(rc_dir)}else{None};
     for name in names.into_iter().take(SERVICE_LIMIT){
         let path=format!("{dir}/{name}");
-        let Ok(meta)=fs::metadata(&path) else{continue};
+        let Ok(meta)=fs::metadata(&path) else{result.scan_status="partial";continue};
         if !meta.is_file(){continue}
         let executable=meta.permissions().mode()&0o111!=0;
-        let text=read(&path);
-        let slug=service_slug(&name);
-        let procs=service_field(&text,"PROCS").or_else(||service_field(&text,"PROC"));
-        let daemon=procs.is_some()||matches!(slug.as_str(),"dropbear"|"d2k");
-        let mut desc=service_field(&text,"DESC").unwrap_or_else(||slug.clone());
-        if let Some(list)=procs.clone(){
-            if desc.contains("$PROCS")||desc.contains("$PROC"){
-                desc=desc.replace("$PROCS",&list).replace("$PROC",&list);
-            }
+        let text=fs::read_to_string(&path).ok();
+        if text.is_none(){result.scan_status="partial";}
+        let text=text.as_deref().unwrap_or("");
+        // Native OpenWrt's init dir uses unprefixed rc.common scripts, not
+        // Entware's Snn names. Exclude helper files, backups and foreign scripts.
+        if manager=="openwrt"&&!text.is_empty()&&!text.lines().next().unwrap_or("").contains("/etc/rc.common"){continue}
+        let slug=if manager=="openwrt"{name.clone()}else{service_slug(&name)};
+        if result.services.iter().any(|s|s.id==slug){result.scan_status="partial";continue}
+        let procs=service_field(text,"PROCS").or_else(||service_field(text,"PROC")).filter(|v|v.split_whitespace().all(|n|!n.is_empty()&&n.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.'))));
+        let mut desc=service_field(text,"DESC").unwrap_or_else(||slug.clone());
+        if let Some(list)=procs.as_ref(){
+            desc=desc.replace("$PROCS",list).replace("$PROC",list);
         }
-        let enabled_flag=service_field(&text,"ENABLED")
-            .map(|v|v.eq_ignore_ascii_case("yes")).unwrap_or(true);
-        let enabled=match manager{
-            "openwrt"=>openwrt_enabled(&slug),
-            _=>enabled_flag&&executable,
+        let (enabled,enabled_known)=match manager{
+            "openwrt"=>enabled_units.as_ref().map(|ids|(ids.contains(&slug),true)).unwrap_or((false,false)),
+            _=>(service_field(text,"ENABLED").map(|v|v.eq_ignore_ascii_case("yes")).unwrap_or(true)&&executable,!text.is_empty()),
         };
-        let candidates=process_candidates(procs.clone(),slug.as_str());
-        let pids=pids_for_candidates(&candidates);
-        let name_for_ui=match &procs{Some(list)=>list.split_whitespace().next().unwrap_or(slug.as_str()).to_string(),None=>slug.clone()};
+        // PROCS and the built-in adapter aliases are explicit process evidence.
+        // A script without metadata is not necessarily a daemon or a oneshot.
+        let known_oneshot=manager=="entware"&&slug=="kmod_config";
+        let daemon=procs.is_some()||!service_process_aliases(&slug).is_empty();
+        let candidates=if daemon{process_candidates(procs.clone(),&slug)}else{Vec::new()};
+        let pids=pids_for_candidates_in(&candidates,&processes);
+        let status_known=!pids.is_empty()||known_oneshot||(daemon&&processes.complete&&!text.is_empty());
         let category=service_category(&slug,&desc);
-        out.push(ServiceInfo{
-            id:slug.clone(),name:name_for_ui,desc,
-            category,manager,script:path,
-            running:!pids.is_empty(),enabled,daemon,
+        result.services.push(ServiceInfo{
+            id:slug.clone(),name:service_display_name(&slug,&procs),desc,category,manager,script:path,
+            running:!pids.is_empty(),enabled,enabled_known,daemon,status_known,
             protected:service_protected(&slug),pids
         });
     }
-    out
+    result
 }
-fn discover_services()->Vec<ServiceInfo>{
+#[cfg(test)]
+fn discover_services_in(dir:&str,manager:&'static str)->Vec<ServiceInfo>{
+    discover_services_from(dir,manager,"/proc","/etc/rc.d").services
+}
+fn discover_service_snapshot()->ServiceDiscovery{
     let manager=service_manager();
     match service_dir(manager){
-        Some(dir)=>discover_services_in(&dir,manager),
-        None=>Vec::new(),
+        Some(dir)=>discover_services_from(&dir,manager,"/proc","/etc/rc.d"),
+        None=>ServiceDiscovery{manager,scan_status:"unsupported",services:Vec::new()},
     }
 }
-fn services_json(pid_load:&HashMap<u64,f64>,boot_uptime:f64)->String{
-    let services=discover_services();
-    let mut o=format!("{{\"schema_version\":1,\"manager\":{},\"service_actions_enabled\":{},\"services\":[",
-        quoted(service_manager()),service_actions_enabled());
+fn discover_services()->Vec<ServiceInfo>{discover_service_snapshot().services}
+fn service_rows_json(services:&[ServiceInfo],pid_load:&HashMap<u64,f64>,boot_uptime:f64)->String{
+    let mut out=String::from("[");
     for (i,s) in services.iter().enumerate(){
-        if i>0{o.push(',')}
+        if i>0{out.push(',')}
+        let state=service_state(s);
         let (rss,cpu,age)=service_metrics(&s.pids,pid_load,boot_uptime);
-        // "failed" only means: autostart is enabled but nothing is running.
-        let state=if s.running{"running"}
-            else if !s.daemon{"oneshot"}
-            else if s.enabled{"failed"}
-            else{"stopped"};
+        let metrics_known=s.status_known&&s.daemon;
+        let rss_json=json_number(if metrics_known{rss}else{None});
+        let cpu_json=json_number(if metrics_known{cpu}else{None});
         let pid=s.pids.first().map(|p|p.to_string()).unwrap_or_else(||"null".into());
         let age_json=age.map(|a|a.to_string()).unwrap_or_else(||"null".into());
-        o.push_str(&format!(
-            "{{\"id\":{},\"name\":{},\"desc\":{},\"category\":{},\"manager\":{},\"running\":{},\"state\":{},\"enabled\":{},\"protected\":{},\"daemon\":{},\"pid\":{},\"processes\":{},\"ram_mb\":{rss:.1},\"cpu_pct\":{cpu:.1},\"uptime_sec\":{age_json}}}",
+        let enabled_json=if s.enabled_known{s.enabled.to_string()}else{"null".into()};
+        let count_json=if s.status_known{s.pids.len().to_string()}else{"null".into()};
+        out.push_str(&format!(
+            "{{\"id\":{},\"name\":{},\"desc\":{},\"category\":{},\"manager\":{},\"installed\":true,\"detected\":{},\"running\":{},\"state\":{},\"enabled\":{},\"protected\":{},\"daemon\":{},\"pid\":{},\"processes\":{},\"ram_mb\":{},\"cpu_pct\":{},\"uptime_sec\":{age_json}}}",
             quoted(&s.id),quoted(&s.name),quoted(&s.desc),quoted(s.category),quoted(s.manager),
-            s.running,quoted(state),s.enabled,s.protected,s.daemon,pid,s.pids.len()));
+            s.running,s.running,quoted(state),enabled_json,s.protected,s.daemon,pid,count_json,rss_json,cpu_json));
     }
-    o.push_str("]}");
-    o
+    out.push(']');out
 }
-// Policy for the panel's own controls. The monitor cannot stop or restart
-// itself from its own request handler, and SSH must never be switched off from
-// a tokenless LAN page. The DNS resolver keeps its 90 s watchdog, so only
-// disabling its autostart is refused. Bulk actions skip every protected service.
+fn services_json(pid_load:&HashMap<u64,f64>,boot_uptime:f64,access:lan_access::Access)->String{
+    let snapshot=discover_service_snapshot();
+    format!("{{\"schema_version\":1,\"manager\":{},\"scan_status\":{},\"service_actions_enabled\":{},\"services\":{}}}",
+        quoted(snapshot.manager),quoted(snapshot.scan_status),service_actions_enabled_for(access)&&snapshot.scan_status=="complete",service_rows_json(&snapshot.services,pid_load,boot_uptime))
+}
+// One fail-closed policy is shared by individual and bulk mutations. Network,
+// DNS (including DoQ), SSH and the monitor stay read-only regardless of opt-in.
 fn service_action_allowed(id:&str,verb:&str)->bool{
-    match (id,verb){
-        ("cudy-monitor"|"cudy-monitor-pro",_)=>false,
-        ("dropbear",_)=>false,
-        ("doqd","disable")=>false,
-        _=>true,
-    }
+    matches!(verb,"start"|"stop"|"restart"|"enable"|"disable")&&!service_protected(id)
 }
-fn pids_for_service(id:&str)->Vec<u32>{
-    discover_services().into_iter().find(|s|s.id==id).map(|s|s.pids).unwrap_or_default()
+fn pids_for_service(id:&str)->Option<Vec<u32>>{
+    let snapshot=discover_service_snapshot();
+    if snapshot.scan_status!="complete"{return None}
+    snapshot.services.into_iter().find(|s|s.id==id&&service_can_confirm(s)).map(|s|s.pids)
 }
 fn record_event(s:&Arc<Mutex<State>>,detail:String){
     let mut st=s.lock().unwrap_or_else(|e|e.into_inner());
@@ -772,8 +951,8 @@ fn record_event(s:&Arc<Mutex<State>>,detail:String){
 // executable S* scripts. Vendor script contents are never edited.
 fn service_set_autostart(service:&ServiceInfo,enable:bool)->Result<(),String>{
     if service.manager=="openwrt"{
-        let script=format!("/etc/init.d/{}",service.id);
-        let mut child=Command::new(&script).arg(if enable{"enable"}else{"disable"})
+        let script=&service.script;
+        let mut child=Command::new(script).arg(if enable{"enable"}else{"disable"})
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?;
         let deadline=Instant::now()+Duration::from_secs(10);
@@ -896,13 +1075,13 @@ fn log_matches(line:&str,needles:&[String])->bool{
     })
 }
 // Bulk actions never touch protected units or one-shot scripts, and the caller
-// must prove it knows how many services will be affected: the count is checked
-// against the discovered list, so a blind POST cannot stop the whole router.
+// must confirm the exact displayed service IDs against fresh discovery,
+// so a same-count replacement cannot alter the confirmed target set.
 fn bulk_targets(services:&[ServiceInfo],verb:&str)->(Vec<ServiceInfo>,Vec<String>){
     let mut affected=Vec::new();
     let mut skipped=Vec::new();
     for service in services{
-        let skip=service.protected||!service.daemon||!service_action_allowed(&service.id,verb)
+        let skip=service.protected||!service_can_confirm(service)||!service_action_allowed(&service.id,verb)
             ||(verb=="start"&&service.running)
             ||(verb!="start"&&!service.running);
         if skip{skipped.push(service.id.clone())}else{affected.push(service.clone())}
@@ -1019,64 +1198,141 @@ fn packages_json()->String{
     o.push_str("]}");
     o
 }
-fn package_actions_enabled()->bool{
+fn admin_flag(name:&str,file:&str)->bool{
+    // The operator must explicitly opt in; absence, bad values and I/O errors deny.
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
-    std::env::var("CUDY_MONITOR_PACKAGE_ACTIONS").ok().as_deref()==Some("1")
-        || read("/opt/etc/cudy-monitor/package-actions").trim()=="1"
-}
-fn service_actions_enabled()->bool{
-    if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return false}
-    // Enabled by default: the panel is a management surface, and every action
-    // still requires a same-origin confirmation. An explicit "0" in the
-    // environment or in the opt-out file turns control off again.
-    if let Ok(value)=std::env::var("CUDY_MONITOR_SERVICE_ACTIONS"){
-        return value.trim()=="1";
+    match std::env::var(name){
+        Ok(value)=>return value.trim()=="1",
+        Err(std::env::VarError::NotUnicode(_))=>return false,
+        Err(std::env::VarError::NotPresent)=>{}
     }
-    let flag=read("/opt/etc/cudy-monitor/service-actions");
-    let flag=flag.trim();
-    if !flag.is_empty(){return flag=="1"}
-    true
+    let config=if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){
+        "/etc/cudy-monitor-pro"
+    }else{"/opt/etc/cudy-monitor"};
+    fs::read_to_string(format!("{config}/{file}")).map(|v|v.trim()=="1").unwrap_or(false)
 }
-fn data(s:&Arc<Mutex<State>>)->String{let (cpu,network,core_load,pid_load)={let state=s.lock().unwrap_or_else(|e|e.into_inner());(state.current_cpu,state.current_network.clone(),state.current_cores.clone(),state.pid_usage.clone())};let (mt,mu,mc,htop_used,available)=mem_detail();let htop_json=htop_used.map(|v|v.to_string()).unwrap_or_else(||"null".into());let available_json=available.map(|v|v.to_string()).unwrap_or_else(||"null".into());let (dt,du,dm)=disk();let (wan_iface,wan_route_status)=default_wan();let wan_json=wan_iface.as_deref().map(quoted).unwrap_or_else(||"null".into());let (connections,connections_max)=connections();let cpu_mhz=cpu_clock_mhz();let service_actions=service_actions_enabled();let up=read("/proc/uptime").split_whitespace().next().and_then(|x|x.parse::<f64>().ok()).unwrap_or(0.)as u64;let mut o=format!("{{\"model\":{},\"platform\":{},\"cpu\":{cpu:.1},\"mem_total\":{mt},\"mem_used\":{mu},\"mem_cached\":{mc},\"mem_htop_used\":{htop_json},\"mem_available\":{available_json},\"disk_total\":{dt},\"disk_used\":{du},\"disk_mount\":{},\"uptime\":{up},\"wan_iface\":{wan_json},\"wan_route_status\":{},\"temps\":[",quoted(&device_model()),quoted(platform()),quoted(&dm),quoted(wan_route_status));for (i,(n,c))in temps().iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"c\":{c:.1}}}",quoted(n)))}o.push_str("],\"network\":[");for(i,(n,rx,tx))in network.iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"rx\":{rx:.0},\"tx\":{tx:.0}}}",quoted(n)))}o.push_str("],\"cores\":[");for(i,(idx,percent))in core_load.iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"id\":{},\"usage\":{:.1}}}",idx,percent))}o.push_str("],\"processes\":[");for(i,(n,pid,rss))in procs().iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"pid\":{pid},\"mem\":{rss},\"cpu\":{:.1}}}",quoted(n),pid_load.get(pid).copied().unwrap_or(0.0)))}o.push_str("],\"services\":[");for(i,n)in["D2K","DoQ","KeenKit"].iter().enumerate(){if i>0{o.push(',')}let pids=service_pids(n);let found=!pids.is_empty();let installed=match *n {"KeenKit"=>std::path::Path::new("/opt/bin/keenkit").exists(),"D2K"=>std::path::Path::new("/opt/etc/init.d/S99d2k").exists(),"DoQ"=>std::path::Path::new("/opt/etc/init.d/S56doqd").exists(),_=>false};let (rss,cpu,age)=service_metrics(&pids,&pid_load,read("/proc/uptime").split_whitespace().next().and_then(|t|t.parse::<f64>().ok()).unwrap_or(0.0));let age_json=age.map(|v|v.to_string()).unwrap_or_else(||"null".into());let pid_json=pids.first().map(|v|v.to_string()).unwrap_or_else(||"null".into());o.push_str(&format!("{{\"name\":{},\"detected\":{found},\"installed\":{installed},\"pid\":{pid_json},\"processes\":{},\"ram_mb\":{rss:.1},\"cpu_pct\":{cpu:.1},\"uptime_sec\":{age_json}}}",quoted(n),pids.len()))}o.push_str(&format!("],\"connections\":{},\"connections_max\":{},\"cpu_mhz\":{},\"service_actions_enabled\":{},\"update_mode\":{},\"auth_enabled\":{},\"monitor_rss_mb\":{:.2},\"version\":{}}}",connections,connections_max,cpu_mhz,service_actions,quoted(if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){"native_apk"}else{"entware"}),!auth_token().is_empty(),own_rss_mb(),quoted(env!("CARGO_PKG_VERSION"))));o}
+fn package_actions_enabled()->bool{false} // No package mutation executor exists yet.
+fn service_actions_enabled()->bool{
+    matches!(auth_state(),AuthState::Enabled(_)) && admin_flag("CUDY_MONITOR_SERVICE_ACTIONS","service-actions")
+}
+fn update_actions_enabled()->bool{
+    matches!(auth_state(),AuthState::Enabled(_)) && admin_flag("CUDY_MONITOR_UPDATE_ACTIONS","update-actions")
+}
+fn qa_readonly()->bool{std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1")}
+fn service_actions_enabled_for(access:lan_access::Access)->bool{
+    !qa_readonly()&&(access.local()||service_actions_enabled())
+}
+fn update_actions_enabled_for(access:lan_access::Access)->bool{
+    !qa_readonly()&&(access.local()||update_actions_enabled())&&signed_update::ready().is_some()
+}
+fn data(s:&Arc<Mutex<State>>,access:lan_access::Access)->String{
+    let (cpu,mut cpu_quality,sample_age,sample_sec,network,core_load,pid_load,own,alerts,diagnostics,disk,disk_age,now_sec)={
+        let state=s.lock().unwrap_or_else(|e|e.into_inner());
+        (state.current_cpu,state.cpu_quality,state.last.elapsed().as_secs(),state.last.duration_since(state.boot).as_secs(),
+         state.current_network.clone(),state.current_cores.clone(),state.pid_usage.clone(),state.own_resources.clone(),state.alerts.clone(),state.diagnostics.clone(),
+         state.disk_reading.clone(),state.disk_at.elapsed().as_secs(),state.boot.elapsed().as_secs())
+    };
+    cpu_quality=sample_quality(cpu_quality,sample_age);
+    let fresh=sample_age<=6;
+    let memory=mem_detail();
+    let disk_fresh=disk_age<=25&&fresh;
+    let (dt,du,dm,disk_quality)=(if disk_fresh{disk.total}else{None},if disk_fresh{disk.used}else{None},disk.path,if disk_fresh{disk.quality}else{"stale"});
+    let own_json=own.json(sample_age);
+    let (wan_iface,wan_route_status)=default_wan();
+    let alerts_json=diagnostics.enrich(alerts.json(now_sec,sample_age),now_sec,wan_route_status);
+    let wan_json=wan_iface.as_deref().map(quoted).unwrap_or_else(||"null".into());
+    let (connections,connections_max)=connections();
+    let cpu_mhz=cpu_clock_mhz();
+    let service_actions=service_actions_enabled_for(access);
+    let up=telemetry_read("/proc/uptime").split_whitespace().next().and_then(|x|x.parse::<f64>().ok()).filter(|v|v.is_finite()&&*v>=0.0);
+    let (readings,rejected)=scan_temps();
+    let (cpu_temp,wifi_temp)=sensor_roles(&readings);
+    let temp_quality=temperature_quality(&readings,rejected);
+    let identity=identity::snapshot(&telemetry_path(""),std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"));
+    let mut o=format!("{{\"model\":{},\"platform\":{},\"identity\":{},\"cpu\":{},\"mem_total\":{},\"mem_used\":{},\"mem_cached\":{},\"mem_htop_used\":{},\"mem_available\":{},\"mem_pct\":{},\"disk_total\":{},\"disk_used\":{},\"disk_pct\":{},\"disk_mount\":{},\"uptime\":{},\"wan_iface\":{},\"wan_route_status\":{},\"cpu_temp\":{},\"wifi_temp\":{},\"telemetry\":{{\"sample_sec\":{},\"sample_age_sec\":{},\"cpu\":{},\"memory\":{},\"disk\":{},\"temperature\":{}}},\"temps\":[",
+        quoted(identity.model()),quoted(identity.platform()),identity.json(),json_number(if fresh{cpu}else{None}),
+        json_integer(memory.total),json_integer(memory.used),json_integer(memory.cached),json_number(memory.htop_used),json_number(memory.available),json_number(memory.percent),
+        json_integer(dt),json_integer(du),json_number(if disk_fresh{disk.percent}else{None}),quoted(dm),json_integer(up.map(|v|v as u64)),wan_json,quoted(wan_route_status),
+        json_number(cpu_temp),json_number(wifi_temp),sample_sec,sample_age,quoted(cpu_quality),quoted(memory.quality),quoted(disk_quality),quoted(temp_quality));
+    for (i,(n,c)) in readings.iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"c\":{c:.1}}}",quoted(n)))}
+    o.push_str("],\"network\":[");
+    for(i,(n,rx,tx))in network.iter().filter(|_|fresh).enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"rx\":{rx:.0},\"tx\":{tx:.0}}}",quoted(n)))}
+    o.push_str("],\"cores\":[");
+    for(i,(idx,percent))in core_load.iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"id\":{},\"usage\":{}}}",idx,json_number(if fresh{*percent}else{None})))}
+    o.push_str("],\"processes\":[");
+    for(i,(n,pid,rss))in procs().iter().enumerate(){if i>0{o.push(',')}o.push_str(&format!("{{\"name\":{},\"pid\":{pid},\"mem\":{},\"cpu\":{}}}",quoted(n),json_integer(*rss),json_number(if fresh{pid_load.get(pid).copied()}else{None})))}
+    let pid_load=if fresh{pid_load}else{HashMap::new()};
+    let snapshot=discover_service_snapshot();let services=service_rows_json(&snapshot.services,&pid_load,up.unwrap_or(f64::NAN));
+    o.push_str(&format!("],\"services\":{},\"services_manager\":{},\"services_scan_status\":{}",services,quoted(snapshot.manager),quoted(snapshot.scan_status)));
+    o.push_str(&format!(",\"connections\":{},\"connections_max\":{},\"cpu_mhz\":{},\"service_actions_enabled\":{},\"update_mode\":{},\"auth_enabled\":{},\"update_actions_enabled\":{},\"monitor_rss_mb\":{},\"monitor_resources\":{},\"alerts\":{},\"device_inventory_access\":{},\"device_inventory_access_mode\":{},\"access_mode\":{},\"local_controls_available\":{},\"local_nonce_required\":{},\"version\":{}}}",json_integer(connections),json_integer(connections_max),json_integer(cpu_mhz),service_actions&&snapshot.scan_status=="complete",quoted(if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){"native_apk"}else{"entware"}),!matches!(auth_state(),AuthState::Disabled),update_actions_enabled_for(access),own_json["rss_mb"],own_json,alerts_json,quoted(if access.devices(){"available"}else{"requires_auth"}),quoted(if access.devices(){access.label()}else{"denied"}),quoted(access.label()),access.local()&&!qa_readonly(),access.local()&&!qa_readonly(),quoted(env!("CARGO_PKG_VERSION"))));o
+}
 fn respond(s:&mut TcpStream,status:&str,typ:&str,body:&[u8]){let header=format!("HTTP/1.1 {status}\r\nContent-Type: {typ}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",body.len());let _=s.write_all(header.as_bytes());let _=s.write_all(body);}
 fn constant_time_match(a:&[u8],b:&[u8])->bool{let mut diff=a.len()^b.len();for i in 0..a.len().max(b.len()){diff|=usize::from(a.get(i).copied().unwrap_or(0)^b.get(i).copied().unwrap_or(0));}diff==0}
-fn update_command(mode:&str)->Result<String,String>{
-    if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){
-        let script="/usr/share/cudy-monitor-pro/update-native.sh";
-        if !std::path::Path::new(script).is_file(){return Err("Native updater is not installed".into());}
-        let output=Command::new("/bin/sh").arg(script).arg(mode).output().map_err(|e|e.to_string())?;
-        if !output.status.success(){return Err(String::from_utf8_lossy(&output.stderr).trim().chars().take(250).collect());}
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-    }
-    let script=std::env::var("CUDY_MONITOR_UPDATER").unwrap_or_else(|_|"/opt/share/cudy-monitor/update.sh".into());
-    if script!= "/opt/share/cudy-monitor/update.sh" && !cfg!(debug_assertions) {
-        return Err("Updater path override forbidden in release builds".into());
-    }
-    if !std::path::Path::new(&script).is_file(){return Err("Updater is not installed".into());}
-    let output=Command::new("/bin/sh").arg(&script).arg(mode).output().map_err(|e|e.to_string())?;
-    if !output.status.success(){return Err(String::from_utf8_lossy(&output.stderr).trim().chars().take(250).collect());}
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
 fn auth_path()->String{
     if cfg!(debug_assertions){if let Ok(path)=std::env::var("CUDY_MONITOR_AUTH_FILE"){return path;}}
     if std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1"){
         "/etc/cudy-monitor-pro/access-token".into()
     }else{"/opt/etc/cudy-monitor/access-token".into()}
 }
-fn auth_token()->String{
-    if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return String::new()}
-    let value=read(&auth_path());
+#[derive(PartialEq,Eq)]
+enum AuthState { Disabled, Enabled(String), Invalid }
+// A separately stored marker distinguishes never-enabled from a lost key. It is
+// retained on failed setup/recovery and removed only by authenticated disable.
+fn auth_marker(path:&str)->String{format!("{path}.enabled")}
+fn auth_state_at(path:&str)->AuthState{
+    let marker=match fs::symlink_metadata(auth_marker(path)){
+        Ok(meta) if meta.is_file()=>true,
+        Ok(_)=>return AuthState::Invalid,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+        Err(_)=>return AuthState::Invalid,
+    };
+    let meta=match fs::symlink_metadata(path){
+        Ok(meta)=>meta,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return if marker{AuthState::Invalid}else{AuthState::Disabled},
+        Err(_)=>return AuthState::Invalid,
+    };
+    // Do not open a symlink, directory or device/FIFO as a credential file.
+    // Read at most 67 bytes; malformed/oversize/invalid UTF-8 is never disabled.
+    if !meta.is_file() || meta.len()>66 || meta.permissions().mode()&0o077!=0 || meta.permissions().mode()&0o400==0{return AuthState::Invalid}
+    let mut value=String::new();
+    if fs::File::open(path).and_then(|f|f.take(67).read_to_string(&mut value)).is_err(){return AuthState::Invalid}
     let token=value.trim();
-    if token.len()==64 && token.bytes().all(|c|c.is_ascii_hexdigit()){token.to_owned()}else{String::new()}
+    if value.len()<=66 && token.len()==64 && token.bytes().all(|c|c.is_ascii_hexdigit()){
+        AuthState::Enabled(token.to_owned())
+    }else{AuthState::Invalid}
 }
-fn create_auth_token()->std::io::Result<String>{
-    let path=auth_path();
-    if let Some(parent)=std::path::Path::new(&path).parent(){
+static AUTH_STATE_LOCK:Mutex<bool>=Mutex::new(false);
+// Serialize web mutations through completion/dispatch so auth disable cannot
+// interleave with another initial authorization decision. Read-only calls never wait.
+static AUTH_MUTATION_LOCK:Mutex<()>=Mutex::new(());
+fn auth_state()->AuthState{
+    if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){return AuthState::Disabled}
+    let mut was_enabled=AUTH_STATE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let current=auth_state_at(&auth_path());
+    if !matches!(current,AuthState::Disabled){*was_enabled=true;}
+    // Also lock if both files vanish while the daemon is running (e.g. lost /opt).
+    if *was_enabled && matches!(current,AuthState::Disabled){AuthState::Invalid}else{current}
+}
+fn ensure_auth_marker(path:&str)->std::io::Result<()> {
+    let marker=auth_marker(path);
+    match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&marker){
+        Ok(mut file)=>{file.write_all(b"1\n")?;file.sync_all()?;},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists && fs::symlink_metadata(&marker).map(|m|m.is_file()).unwrap_or(false)=>{},
+        Err(e)=>return Err(e),
+    }
+    // Persist directory entries before creating/removing the key on flash.
+    if let Some(parent)=std::path::Path::new(path).parent(){fs::File::open(parent)?.sync_all()?;}
+    Ok(())
+}
+fn create_auth_token_at(path:&str)->std::io::Result<String>{
+    if let Some(parent)=std::path::Path::new(path).parent(){
         fs::create_dir_all(parent)?;
         if parent==std::path::Path::new("/etc/cudy-monitor-pro") || parent==std::path::Path::new("/opt/etc/cudy-monitor") {
             fs::set_permissions(parent,fs::Permissions::from_mode(0o700))?;
         }
     }
+    // Marker first: an interrupted creation leaves authentication locked, never open.
+    ensure_auth_marker(path)?;
     let mut raw=[0u8;32];
     fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
     let value=raw.iter().map(|b|format!("{b:02x}")).collect::<String>();
@@ -1084,34 +1340,40 @@ fn create_auth_token()->std::io::Result<String>{
     file.write_all(value.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    if let Some(parent)=std::path::Path::new(path).parent(){fs::File::open(parent)?.sync_all()?;}
     Ok(value)
 }
+fn disable_auth_at(path:&str)->std::io::Result<()> {
+    // Never delete a legacy key before a durable marker exists.
+    ensure_auth_marker(path)?;
+    fs::remove_file(path)?;
+    if let Some(parent)=std::path::Path::new(path).parent(){fs::File::open(parent)?.sync_all()?;}
+    fs::remove_file(auth_marker(path))?;
+    if let Some(parent)=std::path::Path::new(path).parent(){fs::File::open(parent)?.sync_all()?;}
+    Ok(())
+}
+// Unique header values avoid ambiguous duplicate security headers.
+fn unique_header<'a>(req:&'a str,key:&str)->Option<&'a str>{
+    let mut values=req.lines().skip(1).take_while(|line|!line.is_empty()).filter_map(|line|line.split_once(':'))
+        .filter(|(k,_)|k.eq_ignore_ascii_case(key)).map(|(_,v)|v.trim());
+    let value=values.next().unwrap_or("");
+    if values.next().is_some(){None}else{Some(value)}
+}
 fn same_origin(req:&str,c:&TcpStream,action:&str)->bool{
-    let header=|key:&str|->String{req.lines().find_map(|l|l.split_once(':')
-        .filter(|(k,_)|k.eq_ignore_ascii_case(key))
-        .map(|(_,v)|v.trim().to_owned())).unwrap_or_default()};
-    let host=header("Host");
-    // Some privacy-conscious clients omit Origin on same-origin POST requests.
-    // Our first-party UI sends a non-simple custom header in that case; a
-    // cross-site browser cannot send it without a CORS preflight (we do not
-    // permit CORS). Never accept a foreign Origin even with the custom header.
+    if !c.local_addr().ok().is_some_and(|local|lan_access::strict_headers(req,local)){return false}
+    let (Some(host),Some(origin),Some(page_origin),Some(fetch_site),Some(action_header))=(
+        unique_header(req,"Host"),unique_header(req,"Origin"),unique_header(req,"X-Monitor-Page-Origin"),
+        unique_header(req,"Sec-Fetch-Site"),unique_header(req,"X-Monitor-Action"))else{return false};
     let expected=format!("http://{host}");
-    let origin=header("Origin");
-    let page_origin=header("X-Monitor-Page-Origin");
-    let fetch_site=header("Sec-Fetch-Site");
-    let origin_ok=if !origin.is_empty() {
-        origin==expected
-    } else {
-        page_origin==expected && fetch_site!="cross-site" && fetch_site!="same-site"
-    };
-    !host.is_empty() && host==addr_for_host(c) && origin_ok
-        && header("X-Monitor-Action")==action
+    // Privacy-conscious first-party clients may omit Origin. Their custom,
+    // non-simple page-origin header cannot be set cross-site without CORS.
+    let origin_ok=if !origin.is_empty(){origin==expected}else{page_origin==expected};
+    let host_ok=host==addr_for_host(c)||c.local_addr().ok().is_some_and(|a|a.port()==80&&host==a.ip().to_string());
+    !host.is_empty() && host_ok && origin_ok &&
+        (page_origin.is_empty() || page_origin==expected) && !matches!(fetch_site,"cross-site"|"same-site") && action_header==action
 }
 fn authorized(req:&str,token:&str)->bool{
-    let candidate=req.lines().find_map(|l|l.split_once(':')
-        .filter(|(k,_)|k.eq_ignore_ascii_case("X-Monitor-Token"))
-        .map(|(_,v)|v.trim())).unwrap_or("");
-    constant_time_match(candidate.as_bytes(),token.as_bytes())
+    unique_header(req,"X-Monitor-Token").map(|candidate|constant_time_match(candidate.as_bytes(),token.as_bytes())).unwrap_or(false)
 }
 fn addr_for_host(c:&TcpStream)->String { c.local_addr().map(|a|a.to_string()).unwrap_or_default() }
 // Collect HTTP headers across TCP reads: a single read is not guaranteed to
@@ -1138,21 +1400,111 @@ fn read_headers(c:&mut TcpStream)->std::io::Result<Option<String>> {
             std::io::ErrorKind::InvalidData,"request headers too large")); }
     }
 }
-fn semver_tuple(value:&str)->Option<(u64,u64,u64)> {
-    let mut parts=value.split('.');
-    let parse=|p:Option<&str>|->Option<u64> {
-        let v=p?;
-        if v.is_empty() || !v.bytes().all(|c|c.is_ascii_digit()) { return None; }
-        v.parse::<u64>().ok()
-    };
-    let version=(parse(parts.next())?,parse(parts.next())?,parse(parts.next())?);
-    if parts.next().is_some() { return None; }
-    Some(version)
-}
+#[cfg(test)]
 fn update_available(latest:&str,current:&str)->Option<bool> {
-    Some(semver_tuple(latest)? > semver_tuple(current)?)
+    Some(signed_update::version(latest)? > signed_update::version(current)?)
 }
-fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
+fn device_cache(s:&Arc<Mutex<State>>)->Arc<Mutex<devices::DeviceCache>>{
+    s.lock().unwrap_or_else(|e|e.into_inner()).device_cache.clone()
+}
+fn clear_device_cache(s:&Arc<Mutex<State>>){
+    device_cache(s).lock().unwrap_or_else(|e|e.into_inner()).clear();
+}
+fn socket_lan_proof(request:&str,c:&TcpStream)->Option<lan_access::DirectLan>{
+    lan_access::verify_socket(request,c.local_addr().ok()?,c.peer_addr().ok()?)
+}
+static LOCAL_ACTION_REGISTRY:std::sync::OnceLock<Mutex<local_actions::Registry>>=std::sync::OnceLock::new();
+fn local_registry()->&'static Mutex<local_actions::Registry>{LOCAL_ACTION_REGISTRY.get_or_init(||Mutex::new(local_actions::Registry::new()))}
+fn clear_local_sessions(){if let Some(registry)=LOCAL_ACTION_REGISTRY.get(){registry.lock().unwrap_or_else(|e|e.into_inner()).clear();}}
+fn burn_local_confirmation(request:&str){
+    if let (Some(registry),Some(session),Some(nonce))=(LOCAL_ACTION_REGISTRY.get(),unique_header(request,"X-Monitor-Local-Session"),unique_header(request,"X-Monitor-Local-Nonce")){
+        registry.lock().unwrap_or_else(|e|e.into_inner()).burn(session,nonce,Instant::now());
+    }
+}
+fn current_auth_context(prior:&AuthState,request:&str)->bool{
+    match (prior,auth_state()){
+        (AuthState::Disabled,AuthState::Disabled)=>true,
+        (AuthState::Enabled(old),AuthState::Enabled(new))=>constant_time_match(old.as_bytes(),new.as_bytes())&&authorized(request,&new),
+        _=>false,
+    }
+}
+fn local_key(auth:&AuthState)->Option<&str>{if let AuthState::Enabled(key)=auth{Some(key)}else{None}}
+fn script_binding(path:&str)->Option<String>{
+    use std::os::unix::fs::MetadataExt;
+    let m=fs::metadata(path).ok()?;if !m.is_file(){return None}
+    Some(serde_json::json!([path,m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.mode()]).to_string())
+}
+fn single_binding(service:&ServiceInfo)->Option<String>{
+    Some(serde_json::json!([service.id,script_binding(&service.script)?,service.running,service.enabled,service.enabled_known]).to_string())
+}
+fn bulk_binding(services:&[ServiceInfo])->Option<String>{
+    let mut bindings=services.iter().map(|s|single_binding(s)).collect::<Option<Vec<_>>>()?;
+    bindings.sort();Some(serde_json::json!(bindings).to_string())
+}
+fn affected_ids_match(services:&[ServiceInfo],expected:&[String])->bool{
+    let mut ids=services.iter().map(|s|s.id.as_str()).collect::<Vec<_>>();ids.sort_unstable();
+    !ids.is_empty()&&ids.windows(2).all(|p|p[0]<p[1])&&ids.iter().copied().eq(expected.iter().map(String::as_str))
+}
+fn update_binding(version:&str)->Option<(signed_update::Snapshot,String)>{
+    let snapshot=signed_update::snapshot()?;let (latest,current)=signed_update::check(&snapshot)?;
+    if !signed_update::matches_target(&latest,&current,env!("CARGO_PKG_VERSION"),version){return None}
+    let binding=serde_json::json!([version,env!("CARGO_PKG_VERSION"),snapshot.binding()]).to_string();Some((snapshot,binding))
+}
+fn rollback_binding(expected_current:&str,expected_previous:&str)->Option<(signed_update::Snapshot,String)>{
+    let snapshot=signed_update::snapshot()?;let (previous,current)=signed_update::rollback_check(&snapshot)?;
+    if !signed_update::matches_rollback(&previous,&current,env!("CARGO_PKG_VERSION"),expected_current,expected_previous){return None}
+    let binding=serde_json::json!(["rollback",expected_current,expected_previous,env!("CARGO_PKG_VERSION"),snapshot.binding()]).to_string();Some((snapshot,binding))
+}
+fn prepare_local_binding(target:&local_actions::Target,auth:&AuthState)->Option<String>{
+    match target{
+        local_actions::Target::AuthEnable if matches!(auth,AuthState::Disabled)=>Some("auth-disabled".into()),
+        local_actions::Target::AuthDisable if matches!(auth,AuthState::Enabled(_))=>Some("auth-enabled".into()),
+        local_actions::Target::UpdateApply{version}=>update_binding(version).map(|(_,binding)|binding),
+        local_actions::Target::UpdateRollback{current,previous}=>rollback_binding(current,previous).map(|(_,binding)|binding),
+        local_actions::Target::Service{id,verb}=>{
+            let snapshot=discover_service_snapshot();if snapshot.scan_status!="complete"{return None}
+            let service=snapshot.services.iter().find(|s|s.id==*id)?;
+            if !service_action_allowed(&service.id,verb)||!service_can_confirm(service)||((verb=="enable"||verb=="disable")&&!service.enabled_known){return None}
+            single_binding(service)
+        }
+        local_actions::Target::Bulk{verb,ids}=>{
+            let snapshot=discover_service_snapshot();if snapshot.scan_status!="complete"{return None}
+            let (affected,_)=bulk_targets(&snapshot.services,verb);
+            if !affected_ids_match(&affected,ids){return None}bulk_binding(&affected)
+        }
+        _=>None,
+    }
+}
+fn binding_matches(expected:Option<&str>,actual:Option<String>)->bool{
+    expected.map_or(true,|value|actual.as_deref()==Some(value))
+}
+fn local_action_still_allowed(expected:Option<&str>,proof:Option<&lan_access::DirectLan>,auth:&AuthState,request:&str,c:&TcpStream)->bool{
+    expected.is_none()||(current_auth_context(auth,request)&&lan_access::proof_unchanged(proof,socket_lan_proof(request,c).as_ref()))
+}
+fn request_access(request:&str,c:&TcpStream,auth:&AuthState)->(lan_access::Access,Option<lan_access::DirectLan>){
+    match auth{
+        AuthState::Enabled(key) if authorized(request,key)=>{
+            let proof=socket_lan_proof(request,c);
+            (if proof.is_some(){lan_access::Access::AuthenticatedLan}else{lan_access::Access::Authenticated},proof)
+        }
+        AuthState::Disabled=>{
+            let (Ok(local),Ok(peer))=(c.local_addr(),c.peer_addr())else{return (lan_access::Access::Denied,None)};
+            if lan_access::local_maintenance(request,local,peer){(lan_access::Access::LocalMaintenance,None)}
+            else if let Some(proof)=lan_access::verify_socket(request,local,peer){(lan_access::Access::VerifiedLan,Some(proof))}
+            else{(lan_access::Access::Denied,None)}
+        }
+        _=>(lan_access::Access::Denied,None),
+    }
+}
+fn device_access(request:&str,c:&TcpStream)->Result<(lan_access::Access,Option<lan_access::DirectLan>),(&'static str,&'static [u8])>{
+    let auth=auth_state();
+    match auth{
+        AuthState::Invalid=>Err(("503 Service Unavailable",br#"{"error":"authorization configuration unavailable; contact local administrator"}"#)),
+        AuthState::Enabled(ref key) if !authorized(request,key)=>Err(("401 Unauthorized",br#"{"error":"unauthorized"}"#)),
+        _=>{let access=request_access(request,c,&auth);if access.0.devices(){Ok(access)}else{Err(("403 Forbidden",br#"{"error":"device inventory requires verified direct LAN or enabled authorization","reason":"lan_unverified"}"#))}}
+    }
+}
+fn handle(mut c:TcpStream,s:Arc<Mutex<State>>){
     // LAN clients can view without a token; remote/WAN clients are always denied.
     let peer_ok=c.peer_addr().map(|p|p.ip().is_loopback() || match p.ip(){std::net::IpAddr::V4(v)=>v.is_private(),std::net::IpAddr::V6(_)=>false}).unwrap_or(false);
     if !peer_ok {respond(&mut c,"403 Forbidden","text/plain",b"LAN only");return;}
@@ -1177,38 +1529,119 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
     if line.starts_with("GET /health HTTP/") {
         respond(&mut c,"200 OK","text/plain",b"ok");return;
     }
+    let _mutation_guard=if !line.starts_with("GET "){Some(AUTH_MUTATION_LOCK.lock().unwrap_or_else(|e|e.into_inner()))}else{None};
+    let auth=auth_state();
     if line.starts_with("GET /api/auth/status HTTP/"){
-        let body=format!("{{\"enabled\":{}}}",!auth_token().is_empty());
-        respond(&mut c,"200 OK","application/json",body.as_bytes());return;
+        let body=match auth{
+            AuthState::Disabled=>br#"{"enabled":false,"state":"disabled","bootstrap":"local_admin"}"#.as_slice(),
+            AuthState::Enabled(_)=>br#"{"enabled":true,"state":"enabled"}"#.as_slice(),
+            AuthState::Invalid=>br#"{"enabled":true,"state":"invalid","error":"authorization configuration unavailable"}"#.as_slice(),
+        };
+        respond(&mut c,"200 OK","application/json",body);return;
+    }
+    // Only health, static shell and narrowly scoped auth status stay public.
+    // A bad or missing enabled key is never treated as anonymous access.
+    match &auth{
+        AuthState::Invalid=>{clear_local_sessions();clear_device_cache(&s);respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"authorization configuration unavailable; contact local administrator"}"#);return;},
+        AuthState::Enabled(key) if !authorized(&request,key)=>{burn_local_confirmation(&request);respond(&mut c,"401 Unauthorized","application/json",br#"{"error":"unauthorized"}"#);return;},
+        _=>{}
+    }
+    let (access,access_proof)=request_access(&request,&c,&auth);
+    if access==lan_access::Access::Denied{burn_local_confirmation(&request);clear_device_cache(&s);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified direct LAN or enabled authorization required","reason":"lan_unverified"}"#);return;}
+    if access==lan_access::Access::LocalMaintenance&&line.starts_with("GET /api/status HTTP/"){clear_device_cache(&s);}
+    // Local control sessions are automatic protocol state, not an operator opt-in.
+    // The existing QA-readonly gate runs before this code.
+    if line.starts_with("GET /api/local/session HTTP/"){
+        if !access.local()||qa_readonly()||unique_header(&request,"X-Monitor-Local-Client")!=Some("1")||!current_auth_context(&auth,&request){
+            respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified same-origin LAN session required"}"#);return;
+        }
+        let Some(proof)=socket_lan_proof(&request,&c).filter(|p|Some(p)==access_proof.as_ref())else{respond(&mut c,"403 Forbidden","application/json",br#"{"error":"LAN proof unavailable or changed"}"#);return;};
+        let issued=local_registry().lock().unwrap_or_else(|e|e.into_inner()).issue(&proof,local_key(&auth),Instant::now());
+        if let Some(token)=issued{
+            let body=serde_json::json!({"session_token":token,"expires_sec":local_actions::SESSION_SEC}).to_string();
+            respond(&mut c,"200 OK","application/json",body.as_bytes());
+        }else{respond(&mut c,"429 Too Many Requests","application/json",br#"{"error":"local session capacity unavailable"}"#);}
+        return;
+    }
+    if line.starts_with("POST /api/local/prepare HTTP/"){
+        if !access.local()||qa_readonly()||!same_origin(&request,&c,"prepare")||!current_auth_context(&auth,&request){
+            respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified LAN same-origin confirmation required"}"#);return;
+        }
+        let (Some(proof),Some(session),Some(raw))=(socket_lan_proof(&request,&c).filter(|p|Some(p)==access_proof.as_ref()),unique_header(&request,"X-Monitor-Local-Session"),unique_header(&request,"X-Monitor-Prepare-Target"))else{
+            respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local session or LAN proof unavailable"}"#);return;
+        };
+        if !local_registry().lock().unwrap_or_else(|e|e.into_inner()).valid(&proof,local_key(&auth),session,Instant::now()){
+            respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local session invalid or expired"}"#);return;
+        }
+        let Some(target)=local_actions::Target::parse(raw)else{respond(&mut c,"400 Bad Request","application/json",br#"{"error":"unsupported local action target"}"#);return;};
+        let Some(binding)=prepare_local_binding(&target,&auth)else{respond(&mut c,"409 Conflict","application/json",br#"{"error":"local action protected, unavailable or changed"}"#);return;};
+        if !current_auth_context(&auth,&request)||socket_lan_proof(&request,&c).as_ref()!=Some(&proof){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"authorization or LAN proof changed"}"#);return;}
+        let issued=local_registry().lock().unwrap_or_else(|e|e.into_inner()).prepare(&proof,local_key(&auth),session,raw,binding,Instant::now());
+        if let Some(nonce)=issued{
+            let body=serde_json::json!({"nonce":nonce,"expires_sec":local_actions::NONCE_SEC}).to_string();
+            respond(&mut c,"200 OK","application/json",body.as_bytes());
+        }else{respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local confirmation unavailable"}"#);}
+        return;
+    }
+    let mut local_binding=None;let mut local_proof=None;
+    if !line.starts_with("GET "){
+        if access.local(){
+            let raw=line.split_whitespace().nth(1).unwrap_or("");
+            let Some(target)=local_actions::Target::parse(raw)else{burn_local_confirmation(&request);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"unsupported local action"}"#);return;};
+            if !same_origin(&request,&c,&target.action())||!current_auth_context(&auth,&request){
+                burn_local_confirmation(&request);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified LAN same-origin action required"}"#);return;
+            }
+            let (Some(proof),Some(session),Some(nonce))=(socket_lan_proof(&request,&c).filter(|p|Some(p)==access_proof.as_ref()),unique_header(&request,"X-Monitor-Local-Session"),unique_header(&request,"X-Monitor-Local-Nonce"))else{
+                burn_local_confirmation(&request);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local session and one-use confirmation required"}"#);return;
+            };
+            local_binding=local_registry().lock().unwrap_or_else(|e|e.into_inner()).consume(&proof,local_key(&auth),session,nonce,raw,Instant::now());
+            if local_binding.is_none()||!current_auth_context(&auth,&request){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local confirmation invalid, expired or reused"}"#);return;}
+            local_proof=Some(proof);
+        }else if matches!(auth,AuthState::Disabled){
+            burn_local_confirmation(&request);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local maintenance is read-only; verified LAN or authorization required"}"#);return;
+        }
+    }
+    if line.starts_with("GET /api/devices HTTP/"){
+        // Authenticated or directly verified LAN only. Loopback maintenance
+        // cannot expose private client inventory through a local proxy.
+        if !access.devices(){clear_device_cache(&s);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"device inventory requires verified direct LAN or enabled authorization","reason":"lan_unverified"}"#);return;}
+        let root=telemetry_path("");
+        let native=std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1")||platform()=="OpenWrt";
+        let result={let cache=device_cache(&s);let mut cache=cache.lock().unwrap_or_else(|e|e.into_inner());cache.response(&root,native,access.label())};
+        match device_access(&request,&c){
+            Ok((after,proof)) if after.label()==access.label()&&proof==access_proof=>{},
+            Ok(_)=>{clear_device_cache(&s);respond(&mut c,"403 Forbidden","application/json",br#"{"error":"device inventory access changed; refresh","reason":"access_changed"}"#);return;},
+            Err((status,body))=>{clear_device_cache(&s);respond(&mut c,status,"application/json",body);return;}
+        }
+        respond(&mut c,"200 OK","application/json",result.as_bytes());return;
     }
     if line.starts_with("POST /api/auth/enable HTTP/"){
-        if !same_origin(&request,&c,"auth-enable"){
-            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
+        if access!=lan_access::Access::VerifiedLan||local_binding.as_deref()!=Some("auth-disabled")||!local_action_still_allowed(local_binding.as_deref(),local_proof.as_ref(),&auth,&request,&c){
+            respond(&mut c,"409 Conflict","application/json",br#"{"error":"authorization already enabled or verified local confirmation required"}"#);return;
         }
-        if !auth_token().is_empty(){
-            respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"authorization already enabled\"}");return;
-        }
-        match create_auth_token(){
-            Ok(key)=>{let body=format!("{{\"enabled\":true,\"key\":{}}}",quoted(&key));
-                respond(&mut c,"200 OK","application/json",body.as_bytes());},
-            Err(_)=>respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"cannot create secure key\"}"),
+        if !same_origin(&request,&c,"auth-enable"){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"same-origin confirmation required"}"#);return;}
+        // Durable marker first. Failure locks access for local recovery; never
+        // silently returns to anonymous control.
+        match create_auth_token_at(&auth_path()){
+            Ok(key)=>{
+                *AUTH_STATE_LOCK.lock().unwrap_or_else(|e|e.into_inner())=true;
+                clear_local_sessions();clear_device_cache(&s);
+                let body=serde_json::json!({"enabled":true,"key":key}).to_string();
+                respond(&mut c,"200 OK","application/json",body.as_bytes());
+            }
+            Err(_)=>{clear_local_sessions();clear_device_cache(&s);respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"authorization setup failed; recover through administrator shell"}"#);}
         }
         return;
     }
-    let token=auth_token();
-    if !token.is_empty() && !authorized(&request,&token){
-        respond(&mut c,"401 Unauthorized","application/json",b"{\"error\":\"unauthorized\"}");return;
-    }
     if line.starts_with("POST /api/auth/disable HTTP/"){
+        if access.local()&&(local_binding.as_deref()!=Some("auth-enabled")||!local_action_still_allowed(local_binding.as_deref(),local_proof.as_ref(),&auth,&request,&c)){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"local authorization confirmation required"}"#);return;}
         if !same_origin(&request,&c,"auth-disable"){
-            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
+            respond(&mut c,"403 Forbidden","application/json",br#"{"error":"same-origin confirmation required"}"#);return;
         }
-        if token.is_empty(){
-            respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"authorization already disabled\"}");return;
-        }
-        match fs::remove_file(auth_path()){
-            Ok(())=>respond(&mut c,"200 OK","application/json",b"{\"enabled\":false}"),
-            Err(_)=>respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"could not disable authorization\"}"),
+        let mut was_enabled=AUTH_STATE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        match disable_auth_at(&auth_path()){
+            Ok(())=>{*was_enabled=false;drop(was_enabled);clear_local_sessions();clear_device_cache(&s);respond(&mut c,"200 OK","application/json",br#"{"enabled":false}"#);},
+            Err(_)=>respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"could not disable authorization"}"#),
         }
         return;
     }
@@ -1221,6 +1654,7 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         let args=target.strip_prefix("/api/logs?source=").unwrap_or("monitor");
         let mut values=args.split('&');
         let source=values.next().unwrap_or("monitor");
+        if access==lan_access::Access::LocalMaintenance&&source!="monitor"{respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified LAN or authorization required for system logs"}"#);return;}
         // Only the explicit value "1" enables showing routine ndmc sessions.
         let include_cli_sessions=values.any(|part|part=="include_cli_sessions=1");
         let body=match source{
@@ -1245,73 +1679,62 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         respond(&mut c,"200 OK","application/json",body.as_bytes());return;
     }
     if line.starts_with("GET /api/services HTTP/"){
-        let pid_load={let state=s.lock().unwrap_or_else(|e|e.into_inner());state.pid_usage.clone()};
-        let up=read("/proc/uptime").split_whitespace().next()
-            .and_then(|x|x.parse::<f64>().ok()).unwrap_or(0.0);
-        let body=services_json(&pid_load,up);
+        let pid_load={let state=s.lock().unwrap_or_else(|e|e.into_inner());if state.last.elapsed().as_secs()<=6{state.pid_usage.clone()}else{HashMap::new()}};
+        let up=telemetry_read("/proc/uptime").split_whitespace().next()
+            .and_then(|x|x.parse::<f64>().ok()).filter(|v|v.is_finite()&&*v>=0.0).unwrap_or(f64::NAN);
+        let body=services_json(&pid_load,up,access);
         respond(&mut c,"200 OK","application/json",body.as_bytes());return;
     }
     if line.starts_with("GET /api/status HTTP/"){
-        let body=data(&s);
+        let body=data(&s,access);
         respond(&mut c,"200 OK","application/json",body.as_bytes());return;
     }
     if line.starts_with("GET /api/update/check HTTP/"){
-        match update_command("--check"){
-            Ok(data)=>{
-                let parts:Vec<_>=data.split_whitespace().collect();
-                let available=if parts.len()==2 {
-                    update_available(parts[0],parts[1])
-                } else {None};
-                let Some(available)=available else {
-                    respond(&mut c,"502 Bad Gateway","application/json",b"{\"error\":\"invalid update metadata\"}");return;
-                };
-                // On OpenWrt, update-native.sh checks /usr/bin/cudy-monitor-pro
-                // on disk, while /api/status reports this running process.
-                // A successful package replacement without a daemon restart can
-                // otherwise claim "up to date" while an old daemon is still live.
-                let running=env!("CARGO_PKG_VERSION");
-                let mismatch=std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1")
-                    && parts[1]!=running;
-                let body=format!("{{\"latest\":{},\"current\":{},\"running\":{},\"available\":{},\"restart_required\":{}}}",
-                    quoted(parts[0]),quoted(parts[1]),quoted(running),available && !mismatch,mismatch);
-                respond(&mut c,"200 OK","application/json",body.as_bytes());
-            }
-            Err(e)=>{
-                let body=format!("{{\"error\":{}}}",quoted(&e));
-                respond(&mut c,"503 Service Unavailable","application/json",body.as_bytes());
-            }
-        }
-        return;
+        if access==lan_access::Access::LocalMaintenance{respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified LAN or authorization required for updater"}"#);return;}
+        let Some(snapshot)=signed_update::snapshot()else{respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"signed update channel not installed on this platform"}"#);return;};
+        let Some((latest,current))=signed_update::check(&snapshot)else{respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"signed update manifest or protocol unavailable"}"#);return;};
+        let running=env!("CARGO_PKG_VERSION");let mismatch=current!=running;
+        let available=signed_update::matches_target(&latest,&current,running,&latest);
+        let body=serde_json::json!({"latest":latest,"current":current,"running":running,"available":available,"restart_required":mismatch,"verified":true}).to_string();
+        respond(&mut c,"200 OK","application/json",body.as_bytes());return;
+    }
+    if line.starts_with("GET /api/update/rollback-check HTTP/"){
+        if access==lan_access::Access::LocalMaintenance{respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified LAN or authorization required for updater"}"#);return;}
+        let Some(snapshot)=signed_update::snapshot()else{respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"signed rollback channel not installed on this platform"}"#);return;};
+        let Some((previous,current))=signed_update::rollback_check(&snapshot)else{respond(&mut c,"503 Service Unavailable","application/json",br#"{"error":"confirmed previous signed generation or pristine configuration unavailable"}"#);return;};
+        let running=env!("CARGO_PKG_VERSION");let available=signed_update::matches_rollback(&previous,&current,running,&current,&previous);
+        let body=serde_json::json!({"previous":previous,"current":current,"running":running,"available":available,"verified":true}).to_string();
+        respond(&mut c,"200 OK","application/json",body.as_bytes());return;
     }
     // Service actions are strictly allowlisted and disabled unless opted in on the router.
     if line.starts_with("POST /api/services/bulk"){
         let target=line.split_whitespace().nth(1).unwrap_or("");
         let rest=target.strip_prefix("/api/services/bulk/").unwrap_or("");
-        let (path,query)=rest.split_once('?').unwrap_or((rest,""));
+        let (path,_)=rest.split_once('?').unwrap_or((rest,""));
         if !matches!(path,"start"|"stop"|"restart"){
             respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported bulk action\"}");return;
         }
         let verb=path;
-        if !service_actions_enabled() {
+        if !service_actions_enabled_for(access) {
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service control disabled\"}");return;
         }
-        let header=|key:&str|->String{request.lines().find_map(|l|l.split_once(':').filter(|(k,_)|k.eq_ignore_ascii_case(key)).map(|(_,v)|v.trim().to_string())).unwrap_or_default()};
-        let host=header("Host");let origin=header("Origin");
         let expected_header=format!("bulk-{verb}");
-        if host!=addr_for_host(&c) || origin!=format!("http://{host}") || header("X-Monitor-Action")!=expected_header{
+        if !same_origin(&request,&c,&expected_header){
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
         }
-        let (affected,skipped)=bulk_targets(&discover_services(),verb);
+        let snapshot=discover_service_snapshot();
+        if snapshot.scan_status!="complete"{
+            respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"service inventory unavailable\"}");return;
+        }
+        let (affected,skipped)=bulk_targets(&snapshot.services,verb);
         if affected.is_empty(){
             respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"no service needs this action\"}");return;
         }
-        // The caller must know how many services it is about to touch.
-        let confirmed=query.split('&').find_map(|part|part.strip_prefix("confirm="))
-            .and_then(|value|value.parse::<usize>().ok());
-        if confirmed!=Some(affected.len()){
-            let body=format!("{{\"error\":\"confirmation count mismatch\",\"expected\":{},\"skipped\":{}}}",
-                affected.len(),skipped.len());
-            respond(&mut c,"400 Bad Request","application/json",body.as_bytes());return;
+        let Some(local_actions::Target::Bulk{verb:confirmed_verb,ids:confirmed_ids})=local_actions::Target::parse(target)else{
+            respond(&mut c,"400 Bad Request","application/json",br#"{"error":"exact canonical affected service IDs required"}"#);return;
+        };
+        if confirmed_verb!=verb||!affected_ids_match(&affected,&confirmed_ids)||!binding_matches(local_binding.as_deref(),bulk_binding(&affected))||!local_action_still_allowed(local_binding.as_deref(),local_proof.as_ref(),&auth,&request,&c){
+            respond(&mut c,"409 Conflict","application/json",br#"{"error":"confirmed affected service set changed; prepare again"}"#);return;
         }
         if SERVICE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){
             respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"another action is running\"}");return;
@@ -1334,11 +1757,11 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
             for (id,script,before) in plan{
                 let ran=run_service_script(&script,&verb_owned,Duration::from_secs(10));
                 let after=pids_for_service(&id);
-                let ok=ran.is_ok() && match verb_owned.as_str(){
-                    "stop"=>after.is_empty(),
-                    "start"=>!after.is_empty(),
-                    _=>!after.is_empty()&&service_restarted(&before,&after),
-                };
+                let ok=ran.is_ok() && after.as_deref().map(|pids|match verb_owned.as_str(){
+                    "stop"=>pids.is_empty(),
+                    "start"=>!pids.is_empty(),
+                    _=>service_restarted(&before,pids),
+                }).unwrap_or(false);
                 if ok{done+=1}else{failed+=1;notes.push(id)}
             }
             let detail=format!("все службы: {verb_owned} — выполнено {done}, ошибок {failed}{}",
@@ -1374,9 +1797,12 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
             respond(&mut c,"400 Bad Request","application/json",b"{\"error\":\"invalid service path\"}");return;
         }
         // 1.2.27 pages used the short ids "d2k" and "doq"; keep them working.
-        let id=match requested{"doq"=>"doqd",other=>other};
+        let id=requested;
         if line.starts_with("GET "){
-            let Some(service)=discover_services().into_iter().find(|s|s.id==id) else{
+            if access==lan_access::Access::LocalMaintenance{respond(&mut c,"403 Forbidden","application/json",br#"{"error":"verified LAN or authorization required for service logs"}"#);return;}
+            let services=discover_services();
+            let canonical=if id=="doq"&&!services.iter().any(|s|s.id=="doq"){"doqd"}else{id};
+            let Some(service)=services.into_iter().find(|s|s.id==canonical) else{
                 respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unknown service\"}");return;
             };
             if verb!="logs"{
@@ -1389,22 +1815,31 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         }
         // Authorization is checked before the service is looked up, so a
         // disabled panel or a foreign origin never reveals which units exist.
-        if !service_actions_enabled() {
+        if !service_actions_enabled_for(access) {
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service control disabled\"}");return;
         }
         if !matches!(verb,"start"|"stop"|"restart"|"enable"|"disable"){
             respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unsupported service action\"}");return;
         }
-        let header=|key:&str|->String{request.lines().find_map(|l|l.split_once(':').filter(|(k,_)|k.eq_ignore_ascii_case(key)).map(|(_,v)|v.trim().to_string())).unwrap_or_default()};
-        let host=header("Host");let origin=header("Origin");
-        if host!=addr_for_host(&c) || origin!=format!("http://{host}") || header("X-Monitor-Action")!=verb{
+        if !same_origin(&request,&c,verb){
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"same-origin confirmation required\"}");return;
         }
-        let Some(service)=discover_services().into_iter().find(|s|s.id==id) else{
+        let snapshot=discover_service_snapshot();
+        if snapshot.scan_status!="complete"{
+            respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"service inventory unavailable\"}");return;
+        }
+        let canonical=if id=="doq"&&!snapshot.services.iter().any(|s|s.id=="doq"){"doqd"}else{id};
+        let Some(service)=snapshot.services.into_iter().find(|s|s.id==canonical) else{
             respond(&mut c,"404 Not Found","application/json",b"{\"error\":\"unknown service\"}");return;
         };
         if !service_action_allowed(&service.id,verb){
             respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"service is protected\"}");return;
+        }
+        if !service_can_confirm(&service)||((verb=="enable"||verb=="disable")&&!service.enabled_known){
+            respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"service status unavailable\"}");return;
+        }
+        if !binding_matches(local_binding.as_deref(),single_binding(&service))||!local_action_still_allowed(local_binding.as_deref(),local_proof.as_ref(),&auth,&request,&c){
+            respond(&mut c,"409 Conflict","application/json",br#"{"error":"confirmed service changed; prepare again"}"#);return;
         }
         if !std::path::Path::new(&service.script).is_file(){
             respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"service script not found\"}");return;
@@ -1435,22 +1870,6 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
         // disruptions.
         if SERVICE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){
             respond(&mut c,"409 Conflict","application/json",b"{\"error\":\"another action is running\"}");return;
-        }
-        // DoQ is the active resolver (LAN:5354). Never leave it off permanently
-        // through a tokenless LAN panel: schedule an independent, best-effort
-        // auto-start BEFORE invoking the stop script. The script path is passed
-        // as a positional argument, never interpolated into shell source.
-        let watchdog=service.id=="doqd" && verb=="stop";
-        if watchdog {
-            let spawned=Command::new("/bin/sh")
-                .arg("-c").arg("sleep 90; exec \"$1\" start").arg("cudy-watchdog").arg(&service.script)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()).spawn();
-            if spawned.is_err() {
-                SERVICE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);
-                respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"DNS recovery watchdog could not start\"}");return;
-            }
         }
         let before_pids=service.pids.clone();
         let action_id={
@@ -1490,24 +1909,26 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
             // a few seconds for daemons to initialize or disappear.
             let expected=action!="stop";
             let mut after_pids=pids_for_service(&service_id);
-            let mut running=!after_pids.is_empty();
-            let mut restarted=action!="restart"||service_restarted(&before_pids,&after_pids);
+            let matches=|pids:Option<&[u32]>|pids.map(|pids|!pids.is_empty()==expected&&
+                (action!="restart"||service_restarted(&before_pids,pids))).unwrap_or(false);
             if exit_ok {
                 for _ in 0..12 {
-                    if running==expected && restarted {break;}
+                    if matches(after_pids.as_deref()){break;}
                     thread::sleep(Duration::from_millis(400));
                     after_pids=pids_for_service(&service_id);
-                    running=!after_pids.is_empty();
-                    restarted=action!="restart"||service_restarted(&before_pids,&after_pids);
                 }
             }
-            let verified=exit_ok && running==expected && restarted;
+            let verified=exit_ok&&matches(after_pids.as_deref());
+            let running=after_pids.as_ref().map(|p|!p.is_empty()).unwrap_or(false);
+            let restarted=after_pids.as_deref().map(|p|service_restarted(&before_pids,p)).unwrap_or(false);
             let detail=if verified{
                 format!("{service_name}: состояние подтверждено ({})",if running{"работает"}else{"остановлен"})
             }else if timed_out{
                 format!("{service_name}: превышено 15 секунд; состояние не подтверждено")
             }else if !exit_ok {
                 format!("{service_name}: команда завершилась ошибкой {}",problem.chars().take(80).collect::<String>())
+            }else if after_pids.is_none(){
+                format!("{service_name}: источник состояния недоступен; результат не подтверждён")
             }else if action=="restart" && !restarted {
                 format!("{service_name}: перезапуск не подтверждён — PID процесса не изменился")
             }else{
@@ -1525,60 +1946,71 @@ fn handle(mut c:TcpStream,s:Arc<Mutex<State>>,token:String){
             record_event(&state,detail);
             SERVICE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);
         });
-        respond(&mut c,"202 Accepted","application/json",
-            if watchdog{&b"{\"status\":\"started\",\"auto_restore_sec\":90}"[..]}
-            else{&b"{\"status\":\"started\"}"[..]});return;
+        respond(&mut c,"202 Accepted","application/json",b"{\"status\":\"started\"}");return;
     }
-    if line.starts_with("POST /api/update/apply HTTP/"){
-        // Use the same first-party origin policy as the authorization endpoints.
-        if !same_origin(&request,&c,"apply") {
-            respond(&mut c,"403 Forbidden","application/json",b"{\"error\":\"origin mismatch\"}");return;
-        }
-        let is_native=std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1");
-        if is_native {
-            // Fail closed when a previously installed APK has not actually
-            // restarted its service; another upgrade should not mask this.
-            if let Ok(output)=Command::new("/usr/bin/cudy-monitor-pro").arg("--version").output() {
-                let disk=String::from_utf8_lossy(&output.stdout);
-                if !output.status.success() {
-                    respond(&mut c,"503 Service Unavailable","application/json",
-                        b"{\"error\":\"installed monitor version check failed\"}");
-                    return;
-                }
-                if disk.trim()!=format!("cudy-monitor-pro {}",env!("CARGO_PKG_VERSION")) {
-                    respond(&mut c,"409 Conflict","application/json",
-                        b"{\"error\":\"installed binary differs from running monitor; check service restart before updating\"}");
-                    return;
-                }
-            } else {
-                respond(&mut c,"503 Service Unavailable","application/json",
-                    b"{\"error\":\"cannot verify installed monitor binary\"}");
-                return;
-            }
-        }
-        let script=if is_native{"/usr/share/cudy-monitor-pro/update-native.sh"}else{"/opt/share/cudy-monitor/update.sh"};
-        if !std::path::Path::new(script).is_file(){
-            respond(&mut c,"503 Service Unavailable","application/json",b"{\"error\":\"updater not installed\"}");return;
-        }
-        // Detached updater survives a restart of this web daemon.
-        let command=if is_native{
-            "umask 077; f=/tmp/cudy-monitor-updater-$$.sh; cp /usr/share/cudy-monitor-pro/update-native.sh \"$f\" || exit 1; sleep 2; /bin/sh \"$f\" --apply >/tmp/cudy-monitor-update.log 2>&1; rm -f \"$f\""
-        }else{"sleep 2; exec /bin/sh /opt/share/cudy-monitor/update.sh --apply >/dev/null 2>&1"};
-        match Command::new("/bin/sh").arg("-c")
-            .arg(command)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()).spawn(){
-            Ok(_)=>respond(&mut c,"202 Accepted","application/json",b"{\"status\":\"started\"}"),
-            Err(_)=>respond(&mut c,"500 Internal Server Error","application/json",b"{\"error\":\"could not start updater\"}"),
-        };
-        return;
+    if line.starts_with("POST /api/update/apply"){
+        if !update_actions_enabled_for(access){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"signed web update channel unavailable or disabled"}"#);return;}
+        let raw=line.split_whitespace().nth(1).unwrap_or("");
+        let Some(local_actions::Target::UpdateApply{version})=local_actions::Target::parse(raw)else{respond(&mut c,"400 Bad Request","application/json",br#"{"error":"exact confirmed version required"}"#);return;};
+        if !same_origin(&request,&c,"apply"){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"origin mismatch"}"#);return;}
+        let Some((snapshot,binding))=update_binding(&version)else{respond(&mut c,"409 Conflict","application/json",br#"{"error":"signed target or running version changed; check again"}"#);return;};
+        if !binding_matches(local_binding.as_deref(),Some(binding))||!current_auth_context(&auth,&request)||!local_action_still_allowed(local_binding.as_deref(),local_proof.as_ref(),&auth,&request,&c){respond(&mut c,"409 Conflict","application/json",br#"{"error":"confirmed updater target or authorization changed; prepare again"}"#);return;}
+        // Exact version is passed as one fixed positional argument; the signed
+        // updater must revalidate that same version against the manifest under
+        // its lock. No arbitrary shell contents or caller-supplied path.
+        if UPDATE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){respond(&mut c,"409 Conflict","application/json",br#"{"error":"update already running"}"#);return;}
+        match snapshot.spawn_apply(&version){
+            Some(mut child)=>{thread::spawn(move||{let _=child.wait();UPDATE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);});respond(&mut c,"202 Accepted","application/json",b"{\"status\":\"started\"}");},
+            None=>{UPDATE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);respond(&mut c,"409 Conflict","application/json",br#"{"error":"signed updater snapshot or context changed; check again"}"#);},
+        };return;
+    }
+    if line.starts_with("POST /api/update/rollback"){
+        if !update_actions_enabled_for(access){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"signed web rollback channel unavailable or disabled"}"#);return;}
+        let raw=line.split_whitespace().nth(1).unwrap_or("");
+        let Some(local_actions::Target::UpdateRollback{current,previous})=local_actions::Target::parse(raw)else{respond(&mut c,"400 Bad Request","application/json",br#"{"error":"exact confirmed current and previous signed versions required"}"#);return;};
+        if !same_origin(&request,&c,"rollback"){respond(&mut c,"403 Forbidden","application/json",br#"{"error":"origin mismatch"}"#);return;}
+        let Some((snapshot,binding))=rollback_binding(&current,&previous)else{respond(&mut c,"409 Conflict","application/json",br#"{"error":"signed current or previous generation changed; check again"}"#);return;};
+        if !binding_matches(local_binding.as_deref(),Some(binding))||!current_auth_context(&auth,&request)||!local_action_still_allowed(local_binding.as_deref(),local_proof.as_ref(),&auth,&request,&c){respond(&mut c,"409 Conflict","application/json",br#"{"error":"confirmed rollback pair or authorization changed; prepare again"}"#);return;}
+        if UPDATE_BUSY.swap(true,std::sync::atomic::Ordering::SeqCst){respond(&mut c,"409 Conflict","application/json",br#"{"error":"update already running"}"#);return;}
+        match snapshot.spawn_rollback(&current,&previous){
+            Some(mut child)=>{thread::spawn(move||{let _=child.wait();UPDATE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);});respond(&mut c,"202 Accepted","application/json",b"{\"status\":\"started\"}");},
+            None=>{UPDATE_BUSY.store(false,std::sync::atomic::Ordering::SeqCst);respond(&mut c,"409 Conflict","application/json",br#"{"error":"signed updater snapshot or context changed; check again"}"#);},
+        };return;
     }
     respond(&mut c,"404 Not Found","text/plain",b"Not found");
 }
 fn main()->std::io::Result<()>{
     if std::env::args().nth(1).as_deref()==Some("--version"){
         println!("cudy-monitor-pro {}",env!("CARGO_PKG_VERSION"));return Ok(());
+    }
+    // Read-only fixed Home probe for trusted extracted package installers.
+    // The Rust parent owns the timeout even when firmware lacks timeout(1).
+    let args:Vec<String>=std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str),Some("--home-lan-detect"|"--home-lan-validate")){
+        let requested=match (args[1].as_str(),args.len()){
+            ("--home-lan-detect",3)=>None,("--home-lan-validate",4)=>Some(args[3].as_str()),
+            _=>return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Expected fixed platform native|entware and optional canonical IPv4")),
+        };
+        let ip=lan_access::provisioning_cli(&args[2],requested).ok_or_else(||std::io::Error::new(std::io::ErrorKind::PermissionDenied,"Verified Home unavailable; use local maintenance"))?;
+        println!("{ip}");return Ok(());
+    }
+    // First-time provisioning/recovery runs in a local administrative shell.
+    if std::env::args().nth(1).as_deref()==Some("--enable-auth"){
+        if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1"){
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"read-only QA instance"));
+        }
+        // Release provisioning must run in a router administrator shell. Linux
+        // effective UID is the second value on the Uid row; unknown denies.
+        if !cfg!(debug_assertions) && telemetry_read("/proc/self/status").lines().find(|line|line.starts_with("Uid:"))
+            .and_then(|line|line.split_whitespace().nth(2))!=Some("0"){
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"local root shell required"));
+        }
+        let path=auth_path();
+        if matches!(auth_state_at(&path),AuthState::Enabled(_)){
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,"authorization already enabled"));
+        }
+        let key=create_auth_token_at(&path)?;
+        println!("{key}");return Ok(());
     }
     // Standalone diagnostic: no listener, sampler, auth or updater is initialized.
     if std::env::args().nth(1).as_deref()==Some("--sensor-probe"){
@@ -1593,16 +2025,33 @@ fn main()->std::io::Result<()>{
     if std::env::var("CUDY_MONITOR_QA_READONLY").ok().as_deref()==Some("1") && addr!="127.0.0.1:8238" {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"QA requires loopback port 8238"));
     }
-    let token=String::new(); // token is read dynamically per request from root-only configuration.
+    // Migrate old installations with existing (even malformed) key files.
+    // If migration cannot persist protection, refuse to start instead of opening.
+    if !matches!(auth_state(),AuthState::Disabled){ensure_auth_marker(&auth_path())?;}
     let bind_ip:std::net::IpAddr=addr.rsplit_once(':').and_then(|(ip,_)|ip.parse().ok())
         .ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid bind address"))?;
     if !(bind_ip.is_loopback() || match bind_ip {std::net::IpAddr::V4(v)=>v.is_private() && !v.is_unspecified(),std::net::IpAddr::V6(_)=>false}) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"Monitor must bind to a specific LAN or loopback address"));
     }
     let start=Instant::now();
-    let state=Arc::new(Mutex::new(State{service_action:None,cpu:cpu(),core_ticks:core_ticks(),current_cores:Vec::new(),events:VecDeque::from([(0,String::from("Монитор запущен; история находится в RAM"))]),high_cpu:false,high_ram:false,pid_ticks:HashMap::new(),pid_usage:HashMap::new(),nets:nets(),last:start,history_at:start,boot:start,history:VecDeque::with_capacity(HISTORY_POINTS),net_histories:HashMap::new(),current_cpu:0.,current_network:Vec::new()}));
+    let initial_cpu=cpu();let own_resources=health::OwnResources::new(own_ticks(),own_rss(),own_binary());
+    let disk_reading=disk();let mut alerts=health::Alerts::default();
+    let memory=mem_detail();
+    alerts.observe(0,(None,"warming"),(memory.percent,memory.quality),Some((disk_reading.percent,disk_reading.quality,disk_metric_source(disk_reading.path))));
+    let state=Arc::new(Mutex::new(State{device_cache:Arc::new(Mutex::new(devices::DeviceCache::new())),service_action:None,cpu:initial_cpu,core_ticks:core_ticks(),current_cores:Vec::new(),events:VecDeque::from([(0,String::from("Монитор запущен; история находится в RAM"))]),own_resources,alerts,diagnostics:diagnostics::Diagnostics::default(),disk_reading,disk_at:start,pid_ticks:HashMap::new(),pid_usage:HashMap::new(),nets:nets(),last:start,history_at:start,boot:start,history:VecDeque::with_capacity(HISTORY_POINTS),net_histories:HashMap::new(),current_cpu:None,cpu_quality:"warming",current_network:Vec::new()}));
     let sampler=Arc::clone(&state);
     thread::spawn(move || loop {thread::sleep(Duration::from_secs(2));sample(&sampler);});
+    // One fixed passive collector, independent of the two-second resource sampler.
+    // Debug fixtures never consult the host journal.
+    let diagnostics_sampler=Arc::clone(&state);
+    thread::spawn(move || loop {
+        let fixture_path=telemetry_path("/proc/monitor-diagnostics-log");
+        let fixture=fixture_path!="/proc/monitor-diagnostics-log";
+        let native=std::env::var("CUDY_MONITOR_NATIVE_APK").ok().as_deref()==Some("1");
+        let reading=if fixture{diagnostics::fixture(&fixture_path,native)}else{diagnostics::collect(native)};
+        {let mut s=diagnostics_sampler.lock().unwrap_or_else(|e|e.into_inner());let at=s.boot.elapsed().as_secs();s.diagnostics.observe(at,reading);}
+        thread::sleep(Duration::from_secs(if fixture{2}else{diagnostics::INTERVAL_SEC}));
+    });
     let listener=TcpListener::bind(&addr)?;
     // A fixed number of workers avoids unbounded thread and memory growth.
     let (tx,rx)=sync_channel::<TcpStream>(16);
@@ -1610,10 +2059,9 @@ fn main()->std::io::Result<()>{
     for _ in 0..4 {
         let state=Arc::clone(&state);
         let rx=Arc::clone(&rx);
-        let token=token.clone();
         thread::spawn(move||loop {
             let stream=match rx.lock().unwrap_or_else(|e|e.into_inner()).recv(){Ok(s)=>s,Err(_)=>break};
-            handle(stream,Arc::clone(&state),token.clone());
+            handle(stream,Arc::clone(&state));
         });
     }
     println!("Cudy Monitor Pro listening at {addr}");
@@ -1734,7 +2182,7 @@ mod tests {
     #[test] fn bulk_actions_skip_protected_and_oneshot(){
         let make=|id:&str,running:bool,daemon:bool,protected:bool|ServiceInfo{
             id:id.into(),name:id.into(),desc:String::new(),category:"extra",manager:"entware",
-            script:format!("/tmp/{id}"),running,enabled:true,daemon,protected,
+            script:format!("/tmp/{id}"),running,enabled:true,enabled_known:true,daemon,status_known:true,protected,
             pids:if running{vec![1]}else{Vec::new()}};
         let services=vec![
             make("dropbear",true,true,true),
@@ -1754,11 +2202,34 @@ mod tests {
         let (restart,_)=bulk_targets(&services,"restart");
         assert_eq!(restart.iter().map(|s|s.id.as_str()).collect::<Vec<_>>(),vec!["d2k"]);
     }
+    #[test] fn local_confirmation_binds_exact_affected_set(){
+        let dir=std::env::temp_dir().join(format!("monitor-local-binding-{}",std::process::id()));
+        let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();
+        let make=|id:&str|{let path=dir.join(id);fs::write(&path,"#!/bin/sh\nexit 0\n").unwrap();ServiceInfo{
+            id:id.into(),name:id.into(),desc:id.into(),category:"extra",manager:"entware",script:path.to_string_lossy().to_string(),
+            running:true,enabled:true,enabled_known:true,daemon:true,status_known:true,protected:service_protected(id),pids:vec![10]}};
+        let d2k=make("d2k");let other=make("sample");let replacement=make("replacement");
+        assert!(service_action_allowed("d2k","restart"));
+        assert!(!service_action_allowed("doqd","restart"));assert!(!service_action_allowed("dropbear","stop"));
+        // A displayed confirmation cannot be silently re-bound at prepare to
+        // a different same-count group discovered after the UI dialog.
+        let local_actions::Target::Bulk{ids,..}=local_actions::Target::parse("/api/services/bulk/restart?confirm=2&ids=d2k,sample").unwrap()else{panic!("bulk target")};
+        assert!(affected_ids_match(&[other.clone(),d2k.clone()],&ids));
+        assert!(!affected_ids_match(&[d2k.clone(),replacement.clone()],&ids));
+        assert!(!affected_ids_match(&[d2k.clone(),d2k.clone()],&ids));
+        let confirmed=bulk_binding(&[d2k.clone(),other.clone()]).unwrap();
+        assert!(binding_matches(Some(&confirmed),bulk_binding(&[other.clone(),d2k.clone()])));
+        assert!(!binding_matches(Some(&confirmed),bulk_binding(&[d2k.clone(),replacement])));
+        let binding=single_binding(&d2k).unwrap();
+        fs::write(&d2k.script,"#!/bin/sh\nexit 1\n# changed\n").unwrap();
+        assert!(!binding_matches(Some(&binding),single_binding(&d2k)));
+        let _=fs::remove_dir_all(&dir);
+    }
     #[test] fn bulk_actions_are_capped(){
         let services:Vec<ServiceInfo>=(0..25).map(|i|ServiceInfo{
             id:format!("svc{i}"),name:format!("svc{i}"),desc:String::new(),category:"extra",
-            manager:"entware",script:format!("/tmp/svc{i}"),running:true,enabled:true,
-            daemon:true,protected:false,pids:vec![i as u32+1]}).collect();
+            manager:"entware",script:format!("/tmp/svc{i}"),running:true,enabled:true,enabled_known:true,
+            daemon:true,status_known:true,protected:false,pids:vec![i as u32+1]}).collect();
         let (affected,_)=bulk_targets(&services,"stop");
         assert_eq!(affected.len(),20,"a bulk action must stay bounded");
     }
@@ -1776,17 +2247,15 @@ mod tests {
         let _=fs::remove_dir_all(&dir);
     }
     #[test] fn protected_services_cannot_be_switched_off(){
-        for verb in ["start","stop","restart","enable","disable"]{
-            assert!(!service_action_allowed("cudy-monitor",verb),"{verb}");
-            assert!(!service_action_allowed("cudy-monitor-pro",verb),"{verb}");
-            assert!(!service_action_allowed("dropbear",verb),"{verb}");
+        for id in ["cudy-monitor","cudy-monitor-pro","dropbear","network","dnsmasq","odhcpd","firewall","doqd","doq","doq-web"]{
+            assert!(service_protected(id));
+            for verb in ["start","stop","restart","enable","disable"]{
+                assert!(!service_action_allowed(id,verb),"{id}/{verb}");
+            }
         }
-        assert!(!service_action_allowed("doqd","disable"));
-        assert!(service_action_allowed("doqd","start"));
-        assert!(service_action_allowed("doqd","stop"));
-        assert!(service_action_allowed("doqd","restart"));
         assert!(service_action_allowed("lighttpd","stop"));
         assert!(service_action_allowed("d2k","disable"));
+        assert!(!service_action_allowed("lighttpd","unknown"));
     }
     #[test] fn autostart_toggles_the_executable_bit_on_entware(){
         let dir=std::env::temp_dir().join(format!("cudy-autostart-{}",std::process::id()));
@@ -1797,7 +2266,7 @@ mod tests {
         fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();
         let service=ServiceInfo{id:"demo".into(),name:"demo".into(),desc:"demo".into(),
             category:"extra",manager:"entware",script:path.to_string_lossy().to_string(),
-            running:false,enabled:false,daemon:true,protected:false,pids:Vec::new()};
+            running:false,enabled:false,enabled_known:true,daemon:true,status_known:true,protected:false,pids:Vec::new()};
         assert!(service_set_autostart(&service,true).is_ok());
         assert_ne!(fs::metadata(&path).unwrap().permissions().mode()&0o111,0);
         assert!(service_set_autostart(&service,false).is_ok());
@@ -1808,7 +2277,7 @@ mod tests {
         let service=ServiceInfo{id:"nosuchservice".into(),name:"nosuchservice".into(),
             desc:String::new(),category:"extra",manager:"entware",
             script:"/nonexistent/S99nosuchservice".into(),
-            running:false,enabled:false,daemon:true,protected:false,pids:Vec::new()};
+            running:false,enabled:false,enabled_known:true,daemon:true,status_known:true,protected:false,pids:Vec::new()};
         let body=service_logs_json(&service,50);
         assert!(body.contains("\"state\":\"unavailable\""),"{body}");
         assert!(body.contains("\"lines\":[]"),"{body}");
@@ -1832,7 +2301,7 @@ mod tests {
         let ids:Vec<_>=services.iter().map(|s|s.id.as_str()).collect();
         assert_eq!(ids,vec!["kmod_config","doqd","disabled","lighttpd"]);
         let doqd=services.iter().find(|s|s.id=="doqd").unwrap();
-        assert_eq!(doqd.name,"doqd");
+        assert_eq!(doqd.name,"DoQ");
         assert_eq!(doqd.desc,"DNS-over-QUIC forwarder");
         assert_eq!(doqd.category,"d2k_doq");
         assert!(doqd.enabled&&doqd.daemon&&doqd.protected&&!doqd.running);
@@ -1869,17 +2338,61 @@ mod tests {
         assert!(!service_protected("lighttpd"));
     }
     #[test] fn service_state_is_honest(){
-        let make=|running:bool,enabled:bool,daemon:bool|{
-            let state=if running{"running"}
-                else if !daemon{"oneshot"}
-                else if enabled{"failed"}
-                else{"stopped"};
-            state
+        let make=|running:bool,enabled:bool,daemon:bool,status_known:bool|{
+            ServiceInfo{id:"demo".into(),name:"demo".into(),desc:"demo".into(),
+                category:"extra",manager:"entware",script:"/nonexistent/S99demo".into(),
+                running,enabled,enabled_known:true,daemon,status_known,protected:false,pids:Vec::new()}
         };
-        assert_eq!(make(true,true,true),"running");
-        assert_eq!(make(false,true,true),"failed");
-        assert_eq!(make(false,false,true),"stopped");
-        assert_eq!(make(false,true,false),"oneshot");
+        assert_eq!(service_state(&make(true,true,true,true)),"running");
+        assert_eq!(service_state(&make(false,true,true,true)),"stopped");
+        assert_eq!(service_state(&make(false,false,true,true)),"stopped");
+        assert_eq!(service_state(&make(false,true,false,true)),"oneshot");
+        assert_eq!(service_state(&make(false,true,true,false)),"unknown");
+    }
+    #[test] fn discovery_removal_unknown_and_native_openwrt(){
+        let base=std::env::temp_dir().join(format!("monitor-discovery-fixtures-{}",std::process::id()));
+        let _=fs::remove_dir_all(&base);
+        let init=base.join("init");let proc=base.join("proc");let rc=base.join("rc");
+        for d in [&init,&proc,&rc]{fs::create_dir_all(d).unwrap();}
+        let write=|name:&str,text:&str|{
+            let p=init.join(name);fs::write(&p,text).unwrap();
+            fs::set_permissions(&p,fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let scan=|manager|discover_services_from(init.to_str().unwrap(),manager,proc.to_str().unwrap(),rc.to_str().unwrap());
+        write("S99d2k","#!/bin/sh\nENABLED=yes\n");
+        write("S99mystery","#!/bin/sh\nPROCS=$DYNAMIC\n");
+        let s=scan("entware");
+        assert_eq!(s.scan_status,"complete");
+        assert_eq!(s.services.iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["d2k","mystery"]);
+        assert_eq!(service_state(&s.services[0]),"stopped");
+        assert_eq!(service_state(&s.services[1]),"unknown");
+        let json:serde_json::Value=serde_json::from_str(&service_rows_json(&s.services,&HashMap::new(),0.0)).unwrap();
+        assert_eq!(json[0]["state"],"stopped");
+        assert_eq!(json[1]["state"],"unknown");
+        assert!(json[1]["processes"].is_null());
+        let pid=proc.join("42");fs::create_dir(&pid).unwrap();
+        fs::write(pid.join("comm"),"d2kd\n").unwrap();
+        fs::write(pid.join("cmdline"),b"/opt/bin/d2kd\0").unwrap();
+        assert_eq!(service_state(&scan("entware").services[0]),"running");
+        fs::remove_dir_all(&proc).unwrap();
+        assert_eq!(service_state(&scan("entware").services[0]),"unknown");
+        fs::remove_file(init.join("S99d2k")).unwrap();
+        assert!(scan("entware").services.iter().all(|x|x.id!="d2k"));
+        fs::remove_file(init.join("S99mystery")).unwrap();
+        fs::create_dir_all(&proc).unwrap();
+        write("dnsmasq","#!/bin/sh /etc/rc.common\nSTART=19\n");
+        write("native","#!/bin/sh /etc/rc.common\nSTART=21\n");
+        write("helper","#!/bin/sh\n");
+        std::os::unix::fs::symlink(init.join("dnsmasq"),rc.join("S19dnsmasq")).unwrap();
+        let s=scan("openwrt");
+        assert_eq!(s.services.iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["dnsmasq","native"]);
+        assert!(s.services[0].enabled);
+        assert!(!s.services[1].enabled);
+        assert_eq!(service_state(&s.services[0]),"stopped");
+        assert_eq!(service_state(&s.services[1]),"unknown");
+        fs::remove_dir_all(&init).unwrap();
+        assert_eq!(scan("openwrt").scan_status,"unavailable");
+        let _=fs::remove_dir_all(&base);
     }
     #[test] fn service_process_uptime_parser_is_fail_closed(){
         let mut fields=vec!["0";20];
@@ -1890,7 +2403,8 @@ mod tests {
         assert_eq!(service_pid_age("malformed",100.0),None);
         assert_eq!(service_pid_age(&stat,f64::NAN),None);
         let empty:HashMap<u64,f64>=HashMap::new();
-        assert_eq!(service_metrics(&[],&empty,100.0),(0.0,0.0,None));
+        assert_eq!(service_metrics(&[],&empty,100.0),(Some(0.0),Some(0.0),None));
+        assert_eq!(service_metrics(&[u32::MAX],&empty,100.0),(None,None,None));
     }
     #[test] fn network_rates_normal_and_new_interface(){
         let old=Net{rx:1000,tx:2000};
@@ -2001,9 +2515,172 @@ pppoe-wan 00000000 00000000 0001 0 0 10 00000000 0 0 0\n";
     #[test] fn history_size(){let mut v=VecDeque::with_capacity(HISTORY_POINTS);for i in 0..3000 {if v.len()==HISTORY_POINTS{v.pop_front();}v.push_back(i)}assert_eq!(v.len(),1080);assert_eq!(v.front(),Some(&1920));}
     #[test] fn restart_identity(){assert!(service_restarted(&[12],&[13]));assert!(service_restarted(&[],&[13]));assert!(!service_restarted(&[12],&[12]));assert!(!service_restarted(&[12],&[]));assert!(!service_restarted(&[12,13],&[13,14]));}
     #[test] fn iface_validation(){assert!(valid_iface("br-lan"));assert!(valid_iface("pppoe-wan"));assert!(valid_iface("wlan0"));assert!(valid_iface("eth0.2"));assert!(!valid_iface("../etc/passwd"));assert!(!valid_iface("bad?iface"));assert!(!valid_iface(""));}
+    #[test] fn telemetry_counter_validity(){
+        let read=|s|cpu_from(s).0.unwrap();
+        let old=read("cpu 10 0 0 90 0 0 0 0 0 0");
+        let zero=read("cpu 10 0 0 190 0 0 0 0 0 0");
+        assert_eq!(measured_cpu(Some(&old),Some(&zero)),(Some(0.0),"ok"));
+        assert_eq!(measured_cpu(Some(&old),Some(&old)),(None,"warming"));
+        assert_eq!(measured_cpu(Some(&zero),Some(&old)),(None,"invalid"));
+        assert_eq!(measured_cpu(None,Some(&old)),(None,"warming"));
+        assert_eq!(cpu_from("").1,"unavailable");
+        assert_eq!(cpu_from("cpu 0 BAD 0 0").1,"invalid");
+        assert_eq!(read("cpu 10 0 0 90 0 0 0 0 100 200").total,100);
+        assert_eq!(sample_quality("ok",2),"ok");
+        assert_eq!(sample_quality("ok",7),"stale");
+        assert_eq!(json_number(Some(0.0)),"0.00");
+        assert_eq!(json_number(None),"null");
+    }
+    #[test] fn telemetry_memory_and_disk_validity(){
+        let zero=memory_from("MemTotal: 1048576 kB\nMemAvailable: 1048576 kB\nCached: 0 kB\n");
+        assert_eq!((zero.used,zero.percent,zero.cached,zero.quality),(Some(0),Some(0.0),Some(0),"ok"));
+        let missing=memory_from("MemTotal: 1048576 kB\n");
+        assert_eq!((missing.used,missing.percent,missing.quality),(None,None,"unavailable"));
+        let invalid=memory_from("MemTotal: 1048576 kB\nMemAvailable: 2048576 kB\n");
+        assert_eq!((invalid.used,invalid.percent,invalid.quality),(None,None,"invalid"));
+        assert_eq!(memory_from("").quality,"unavailable");
+        let disk=disk_from("fs 10240 0 10240 0% /","/opt");
+        assert_eq!((disk.total,disk.used,disk.quality,disk.percent),(Some(10),Some(0),"ok",Some(0.0)));
+        assert_eq!(disk_from("fs 10240 bad 0 100% /","/opt").quality,"invalid");
+        assert_eq!(disk_from("","/opt").quality,"unavailable");
+    }
+    #[test] fn telemetry_sensor_fixture(){
+        let base=std::env::temp_dir().join(format!("monitor-sensors-{}",std::process::id()));
+        let _=fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let thermal=base.join("thermal");let hwmon=base.join("hwmon");
+        let scan=||scan_sysfs_temps(thermal.to_str().unwrap(),hwmon.to_str().unwrap());
+        let (none,rejected)=scan();
+        assert_eq!(temperature_quality(&none,rejected),"unavailable");
+        let zone=thermal.join("thermal_zone0");
+        fs::create_dir_all(&zone).unwrap();
+        fs::write(zone.join("type"),"cpu").unwrap();
+        fs::write(zone.join("temp"),"garbage").unwrap();
+        let (none,rejected)=scan();assert_eq!(temperature_quality(&none,rejected),"invalid");
+        fs::write(zone.join("temp"),"66000").unwrap();
+        let wifi=thermal.join("thermal_zone1");fs::create_dir_all(&wifi).unwrap();
+        fs::write(wifi.join("type"),"wifi").unwrap();fs::write(wifi.join("temp"),"49000").unwrap();
+        let (both,rejected)=scan();assert_eq!(temperature_quality(&both,rejected),"ok");
+        assert_eq!(sensor_roles(&both),(Some(66.0),Some(49.0)));
+        fs::write(wifi.join("temp"),"0").unwrap();
+        let (cpu,rejected)=scan();assert_eq!(temperature_quality(&cpu,rejected),"partial");
+        assert_eq!(sensor_roles(&cpu),(Some(66.0),None));
+        let _=fs::remove_dir_all(&base);
+    }
+    #[test] fn netis_n6_hwmon_fixture_and_aliases(){
+        use std::os::unix::fs::symlink;
+        let root=std::env::temp_dir().join(format!("monitor-netis-hwmon-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let thermal=root.join("thermal");let hwmon=root.join("hwmon");
+        let scan=||scan_sysfs_temps(thermal.to_str().unwrap(),hwmon.to_str().unwrap());
+        assert_eq!(scan(),(Vec::new(),0));
+        // Reverse creation order, matching issue #150's equal values. Generic names
+        // do not establish physical identity or CPU/Wi-Fi role.
+        for id in ["hwmon1","hwmon0"]{
+            let dir=hwmon.join(id);fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("name"),"mt76\n").unwrap();
+            fs::write(dir.join("temp1_label"),"temperature\n").unwrap();
+            fs::write(dir.join("temp1_input"),"47000\n").unwrap();
+            fs::write(dir.join("temp_input"),"31000").unwrap();
+            fs::write(dir.join("temp1_max"),"99999").unwrap();
+        }
+        let (both,rejected)=scan();
+        assert_eq!(both,vec![("hwmon:mt76:temperature [hwmon0:temp1]".into(),47.0),
+                            ("hwmon:mt76:temperature [hwmon1:temp1]".into(),47.0)]);
+        assert_eq!(temperature_quality(&both,rejected),"ok");
+        assert_eq!(sensor_roles(&both),(None,None));
+        // Later #150 tester evidence confirms both mt7915 PHY names as Wi-Fi;
+        // the two channels still do not establish two independent physical dies.
+        for (index,id) in ["hwmon0","hwmon1"].iter().enumerate(){
+            fs::write(hwmon.join(*id).join("name"),format!("mt7915_phy{index}\n")).unwrap();
+        }
+        let (reported,rejected)=scan();
+        assert_eq!(reported,vec![("hwmon:mt7915_phy0:temperature [hwmon0:temp1]".into(),47.0),
+                                ("hwmon:mt7915_phy1:temperature [hwmon1:temp1]".into(),47.0)]);
+        assert_eq!(sensor_roles(&reported),(None,Some(47.0)));assert_eq!(rejected,0);
+        // Missing optional metadata is valid; never infer role from an index.
+        for id in ["hwmon0","hwmon1"]{
+            let dir=hwmon.join(id);
+            fs::remove_file(dir.join("name")).unwrap();
+            fs::remove_file(dir.join("temp1_label")).unwrap();
+        }
+        let (anonymous,rejected)=scan();
+        assert_eq!(anonymous,vec![("hwmon:hwmon0:temp1 [hwmon0:temp1]".into(),47.0),
+                                 ("hwmon:hwmon1:temp1 [hwmon1:temp1]".into(),47.0)]);
+        assert_eq!(sensor_roles(&anonymous),(None,None));assert_eq!(rejected,0);
+        let first=hwmon.join("hwmon0/temp1_input");let second=hwmon.join("hwmon1/temp1_input");
+        fs::remove_file(&second).unwrap();symlink(&first,&second).unwrap();
+        assert_eq!(scan(),(vec![anonymous[0].clone()],0));
+        // A thermal alias of that same canonical file wins deterministically.
+        let zone=thermal.join("thermal_zone0");fs::create_dir_all(&zone).unwrap();
+        fs::write(zone.join("type"),"cpu-thermal\n").unwrap();
+        symlink(&first,zone.join("temp")).unwrap();
+        let (one,rejected)=scan();
+        assert_eq!(one,vec![("thermal:cpu-thermal".into(),47.0)]);
+        assert_eq!(sensor_roles(&one),(Some(47.0),None));assert_eq!(rejected,0);
+        // An unreadable known input (a directory) must not disappear as 'no sensor'.
+        // Deterministic even if tests are run as root, unlike chmod-based fixtures.
+        fs::remove_file(&second).unwrap();fs::create_dir(&second).unwrap();
+        let (one,rejected)=scan();assert_eq!(one.len(),1);
+        assert_eq!(temperature_quality(&one,rejected),"partial");
+        for raw in ["","bad","0","151000","-47000"]{
+            fs::write(&first,raw).unwrap();let (none,rejected)=scan();
+            assert!(none.is_empty());assert_eq!(temperature_quality(&none,rejected),"invalid");
+        }
+        // Genuine independent thermal fallback with hwmon unavailable.
+        fs::remove_dir_all(&hwmon).unwrap();fs::remove_file(zone.join("temp")).unwrap();
+        fs::write(zone.join("temp"),"66000").unwrap();
+        let (fallback,rejected)=scan();
+        assert_eq!(sensor_roles(&fallback),(Some(66.0),None));
+        assert_eq!(temperature_quality(&fallback,rejected),"ok");
+        fs::remove_dir_all(&thermal).unwrap();assert_eq!(scan(),(Vec::new(),0));
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test] fn cpu_math(){assert_eq!(cpu_percent(0,0),0.0);assert_eq!(cpu_percent(100,20),80.0);assert_eq!(cpu_percent(10,100),0.0);}
     #[test] fn json_quote(){assert_eq!(quoted("a\"b"),"\"a\\\"b\"");assert_eq!(quoted("test\n"),"\"test\\n\"");}
     #[test] fn token_match(){assert!(constant_time_match(b"abc",b"abc"));assert!(!constant_time_match(b"abc",b"abd"));assert!(!constant_time_match(b"abc",b"abc0"));}
+    #[test] fn authorization_marker_lifecycle_and_fail_closed(){
+        let dir=std::env::temp_dir().join(format!("cudy-auth-unit-{}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path=dir.join("access-token");let path=path.to_str().unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Disabled));
+        let key=create_auth_token_at(path).unwrap();
+        assert_eq!(key.len(),64);
+        assert!(matches!(auth_state_at(path),AuthState::Enabled(ref v) if v==&key));
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode()&0o777,0o600);
+        for invalid in [b"".as_slice(),b"wrong",b"\xff", &[b'a';67]]{
+            fs::write(path,invalid).unwrap();
+            assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        }
+        fs::write(path,key.as_bytes()).unwrap();
+        fs::set_permissions(path,fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        fs::set_permissions(path,fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        fs::remove_file(path).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        std::os::unix::fs::symlink(dir.join("missing"),path).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        fs::remove_dir(path).unwrap();
+        create_auth_token_at(path).unwrap();
+        disable_auth_at(path).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Disabled));
+        // Legacy keys are accepted and can receive durable markers.
+        let mut f=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path).unwrap();
+        f.write_all(key.as_bytes()).unwrap();drop(f);
+        assert!(matches!(auth_state_at(path),AuthState::Enabled(_)));
+        ensure_auth_marker(path).unwrap();fs::remove_file(path).unwrap();
+        assert!(matches!(auth_state_at(path),AuthState::Invalid));
+        fs::remove_file(auth_marker(path)).unwrap();fs::remove_dir(dir).unwrap();
+    }
+    #[test] fn duplicate_credential_header_is_rejected(){
+        let valid="GET /api/status HTTP/1.1\r\nX-Monitor-Token: fixture-token\r\n\r\n";
+        assert!(authorized(valid,"fixture-token"));
+        assert!(!authorized(&valid.replace("\r\n\r\n","\r\nx-monitor-token: fixture-token\r\n\r\n"),"fixture-token"));
+    }
     #[test] fn semver_update_detection(){
         assert_eq!(update_available("1.0.3","1.0.2"),Some(true));
         assert_eq!(update_available("1.0.3","1.0.3"),Some(false));
@@ -2026,6 +2703,9 @@ pppoe-wan 00000000 00000000 0001 0 0 10 00000000 0 0 0\n";
         assert!(same_origin(&base,&server,"apply"));
         let traditional=format!("POST /api/update/apply HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Monitor-Action: apply\r\n\r\n");
         assert!(same_origin(&traditional,&server,"apply"));
+        assert!(!same_origin(&traditional.replace("\r\n\r\n",&format!("\r\nHost: {host}\r\n\r\n")),&server,"apply"));
+        assert!(!same_origin(&traditional.replace("\r\n\r\n",&format!("\r\nOrigin: http://{host}\r\n\r\n")),&server,"apply"));
+        assert!(!same_origin(&traditional.replace("\r\n\r\n","\r\nSec-Fetch-Site: cross-site\r\n\r\n"),&server,"apply"));
         assert!(!same_origin(&base.replace("X-Monitor-Action: apply","X-Monitor-Action: auth-enable"),&server,"apply"));
         assert!(!same_origin(&base.replace(&format!("http://{host}"),"http://evil.invalid"),&server,"apply"));
         assert!(!same_origin(&base.replace("\r\n\r\n","\r\nOrigin: http://evil.invalid\r\n\r\n"),&server,"apply"));

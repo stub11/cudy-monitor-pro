@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -22,7 +25,7 @@ test('explicit description requires review and separate final publishing click',
  const before=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
  const oldFetch=global.fetch;
  Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',
-  CUDY_TELEGRAM_CHAT_ID:'-1003834368989',CUDY_TELEGRAM_TOPIC_ID:'87621',
+  CUDY_TELEGRAM_CHAT_ID:'-1000000000001',CUDY_TELEGRAM_TOPIC_ID:'4242',
   STORAGE_KV_REST_API_URL:'https://redis.invalid',STORAGE_KV_REST_API_TOKEN:'fixture',
   CUDY_ISSUE_REPORTS_ENABLED:'true',CUDY_GITHUB_ISSUE_TOKEN:'fixture'});
  delete process.env.UPSTASH_REDIS_REST_URL;delete process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -42,8 +45,8 @@ test('explicit description requires review and separate final publishing click',
  const secret=crypto.createHash('sha256').update('fixture|cudyapp-topic-webhook-v1').digest('hex');
  async function say(text){let response={statusCode:200,setHeader(){},end(){}};
   await webhook({method:'POST',headers:{'x-telegram-bot-api-secret-token':secret},
-   body:{update_id:++i,message:{message_id:i,message_thread_id:87621,text,
-   from:{id:71,is_bot:false},chat:{id:-1003834368989,type:'supergroup'}}}},response);
+   body:{update_id:++i,message:{message_id:i,message_thread_id:4242,text,
+   from:{id:71,is_bot:false},chat:{id:-1000000000001,type:'supergroup'}}}},response);
   assert.equal(response.statusCode,200);
  }
  try{

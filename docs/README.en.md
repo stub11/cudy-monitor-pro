@@ -1,40 +1,27 @@
-# Cudy Monitor Pro — English overview
+# Monitor Pro (Cudy Monitor Pro) — English overview
 
-[← Main README (Russian)](../README.md) · [Releases](https://github.com/stub11/cudy-monitor-pro/releases) · [Issues](https://github.com/stub11/cudy-monitor-pro/issues/new/choose)
+[Russian README](../README.md) · [Published releases](https://github.com/stub11/cudy-monitor-pro/releases) · [Issues](https://github.com/stub11/cudy-monitor-pro/issues/new/choose)
 
-> **⚠️ USE AND TEST AT YOUR OWN RISK.** This software is provided **AS IS**, without warranties. Installation, updates or testing may cause network outages, configuration changes or data loss. Make backups first. The author and contributors disclaim liability for damages arising from use of the software to the maximum extent permitted by applicable law.
+Monitor Pro is a lightweight, local Rust dashboard for router resources, services, network statistics and troubleshooting. No required cloud account, external UI dependencies or mandatory telemetry.
 
-Cudy Monitor Pro is a lightweight, self-hosted Rust dashboard for **aarch64 / ARM64 Linux routers with a compatible KeeneticOS environment and Entware mounted at `/opt`**. No CDN, vendor login, or required telemetry.
+**Published line: 1.2.30.** The 1.3.0 source tree is an unpublished local release candidate, not an available stable or testing release. Use the documentation of the specific published release for installation and upgrades; do not install the candidate using legacy commands. Software is provided AS IS. Back up configuration and verify recovery first.
 
-**Beta / community testing:** primarily tested on Cudy WBR3000UAX. Other router hardware and firmware are unverified; the hardware model label is currently hardcoded. MIPS, ARMv7, and generic OpenWrt support are not claimed.
+## What the candidate implements
 
-### Metrics
-- CPU load and cores, memory, processes, temperatures, disk and uptime.
-- Network interfaces and live throughput charts.
-- In-memory history: up to 3 hours of system metrics and 5 minutes of network metrics; cleared on restart.
-- Optional local status display for D2K, DoQ, KeenKit. They are **not required** to run the dashboard.
+- Eight responsive pages, Liquid Soft UI and Aurora Dark, evidence-based platform identity, available CPU/Wi-Fi temperature sensors, process search/sorting and bounded in-memory history.
+- Own CPU utilization, process RSS and running executable size; unavailable package/data/log sizes are not reported as zero.
+- Platform service discovery, confirmed limited lifecycle actions, per-action confirmation and an exact list of affected service IDs for bulk actions; protected services remain restricted. Package inventory API is read-only, with no arbitrary package management.
+- Passive DHCP/ARP/interface observations and topology, reported names where available, private details only under verified access. These observations do not prove physical connectivity, activity or device model.
+- Typed resource warnings and passive repeated system-log errors with source and freshness. A route or absence of errors does not prove DNS/Internet reachability. Active network probes are not implemented.
+- Direct positively verified Home LAN is the only keyless trust zone, optional authorization and exact one-use confirmations. Do not expose the HTTP panel to the Internet, guest networks or public tunnels. Physical isolation remains to be tested.
+- Locally tested signed update/rollback protocol only for standalone Entware installations, with exact version or prior-generation pair and actual running-version verification. Production signing, real migration/recovery and signed native/package-managed APK/IPK update paths remain incomplete.
 
-### Requirements
-ARM64 + Linux shell, functioning Entware at `/opt`, `curl`, `sha256sum`, internet access to GitHub Releases and sufficient free storage.
+## Compatibility and status
 
-### Install
-Connect to the router by SSH. For compatible Keenetic CLI sessions, enter `exec sh` first. Review the installer before running it:
+Earlier published ARM64 versions were tested on Cudy WBR3000UAX with Keenetic Ported and Netis N6 v2 with native OpenWrt. The candidate has been built locally as static ARM64 and MIPSEL executables and unsigned native APKs using the OpenWrt SDK. Limited MIPSEL CLI emulation and synthetic signatures do not establish support for hardware or provide released signed packages. No new hardware compatibility is claimed.
 
-```sh
-mkdir -p /opt/tmp
-/opt/bin/curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/stub11/cudy-monitor-pro/main/cudy-monitor/scripts/install.sh \
-  -o /opt/tmp/cudy-monitor-install.sh
-sed -n '1,180p' /opt/tmp/cudy-monitor-install.sh
-/bin/sh /opt/tmp/cudy-monitor-install.sh
-```
+See the [Russian candidate notes, gaps and release gates](RELEASE-CANDIDATE-1.3.0-RU.md), [signed update/rollback constraints](SIGNED-UPDATE-TARGET.md) and [blocking release gates](C4-RELEASE-BLOCKERS.md). No public deployment until the exact signed artifacts, physical hardware tests, recovery and release approval have been verified.
 
-The installer writes to `/opt`, checks the release binary SHA-256, installs the monitor's Entware service script, and restarts **only the monitor**. It does not flash firmware.
+Never publish unredacted IP/MAC addresses, SSIDs, device names, backups, credentials, or logs. Review any local log export before sharing. [Privacy](PRIVACY.ru.md) · [Security](../SECURITY.md).
 
-By default the server listens on **127.0.0.1:8237**, not on your LAN IP. To make it visible to devices on a trusted LAN, edit `/opt/etc/cudy-monitor/bind` to a specific private IPv4 address with port `8237` and restart `/opt/etc/init.d/S99cudy-monitor`.
-
-**Security:** no built-in authentication. Do not expose port 8237 to the Internet, guest networks or tunnels without independent access protection. Service controls are opt-in and off by default.
-
-For install/uninstall details see [Russian install guide](INSTALL.ru.md). Never publish unredacted IP/MAC addresses, SSIDs, device names, router backups, keys, tokens or logs.
-
-MIT-licensed, independent community project. Not affiliated with Cudy or Keenetic.
+MIT-licensed independent project; not affiliated with hardware or firmware vendors.

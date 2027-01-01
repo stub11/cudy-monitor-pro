@@ -6,6 +6,8 @@ Safety rules enforced here, not in prose:
 - only when every required workflow run for that exact SHA succeeded and no
   check on the commit is failing or still running;
 - version comes from ``cudy-monitor/Cargo.toml``;
+- this legacy publisher hard-blocks 1.3.0+ until an independently reviewed
+  signed-artifact and physical approval validator replaces the gate;
 - release notes must exist in the reviewed ``RELEASE_NOTES_RU`` dictionary;
 - an existing tag or release is never overwritten or edited;
 - assets are taken from the successful runs of that same SHA and validated by
@@ -145,6 +147,26 @@ def load_version(root: Path = ROOT) -> str:
     return version
 
 
+def require_legacy_publishable(version: str) -> None:
+    """The current publisher emits unsigned legacy artifacts only.
+
+    No flag, channel, reviewed notes or dry-run can unlock the new protocol.
+    Remove/replace this gate only with independently verified signed-artifact
+    and physical approval validation for the exact release tree.
+    """
+    if not isinstance(version, str) or len(version)>64 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ReleaseError("invalid release version")
+    if tuple(int(part) for part in version.split(".")) >= (1, 3, 0):
+        raise ReleaseError("1.3.0+ release blocked: signed artifact and physical platform approval validator required; local candidate only")
+
+
+def require_plan_matches_source(plan: dict, root: Path = ROOT) -> None:
+    version = load_version(root)
+    require_legacy_publishable(version)
+    if plan.get("version") != version:
+        raise ReleaseError("release plan version differs from reviewed source")
+
+
 def reviewed_notes(version: str) -> list[str]:
     points = RELEASE_NOTES_RU.get(version)
     if not points or not all(isinstance(item, str) and item.strip() for item in points):
@@ -231,6 +253,9 @@ def plan_release(gh: GitHub, *, sha: str, ref: str, channel: str, root: Path = R
     if not SHA_RE.fullmatch(sha or ""):
         raise ReleaseError("release commit SHA is missing")
 
+    version = load_version(root)
+    require_legacy_publishable(version)
+
     status, head = gh.api("GET", "git/ref/heads/main")
     if status != 200 or not isinstance(head, dict):
         raise ReleaseError("cannot read the current main head")
@@ -238,7 +263,6 @@ def plan_release(gh: GitHub, *, sha: str, ref: str, channel: str, root: Path = R
     if head_sha != sha:
         raise ReleaseError("release commit is not the current main head; rerun on the latest commit")
 
-    version = load_version(root)
     points = reviewed_notes(version)
     tags = tags_for(version)
     for tag in tags.values():
@@ -343,10 +367,14 @@ def _collect_openwrt(assets_dir: Path, version: str, *, include_mipsel: bool) ->
     return files
 
 
-def publish_release(gh: GitHub, *, plan: dict, assets_dir: Path, dry_run: bool = False) -> list[dict]:
-    version = plan["version"]
-    channel = plan["channel"]
-    tags = plan["tags"]
+def publish_release(gh: GitHub, *, plan: dict, assets_dir: Path, dry_run: bool = False, root: Path = ROOT) -> list[dict]:
+    require_plan_matches_source(plan, root)
+    version = plan.get("version")
+    require_legacy_publishable(version)
+    channel = plan.get("channel")
+    tags = plan.get("tags")
+    if channel not in CHANNELS or tags != tags_for(version) or plan.get("prerelease") is not (channel == "testing"):
+        raise ReleaseError("release plan channel or versioned tags are inconsistent")
     body = render_body(version, channel, plan["notes"])
     prerelease = bool(plan["prerelease"])
 
@@ -455,6 +483,7 @@ def main(argv=None) -> int:
                   f"builds={sorted(plan['builds'])}")
             return 0
         plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+        require_plan_matches_source(plan)
         created = publish_release(gh, plan=plan, assets_dir=Path(args.assets_dir),
                                  dry_run=args.dry_run)
         for item in created:

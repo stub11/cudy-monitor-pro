@@ -7,7 +7,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import struct
+import zlib
 import sys
+sys.dont_write_bytecode = True
+from public_privacy_rules import findings as extra_privacy_findings, allowed_email, safe_author_email
 
 ROOT = Path(__file__).resolve().parents[1]
 tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard", "-z"])
@@ -34,16 +38,48 @@ def approved_images() -> dict:
     }
 
 
+def metadata_free_png(payload: bytes) -> bool:
+    # Strictly bounded structural/CRC validation. Reject free-form metadata
+    # chunks (including EXIF, text, ICC, unknown chunks). Visual OCR/manual
+    # privacy review is still mandatory; hash and CRC do not inspect pixels.
+    if not payload.startswith(PNG_MAGIC):
+        return False
+    offset=8
+    allowed={b"IHDR",b"PLTE",b"IDAT",b"IEND",b"tRNS",b"gAMA",b"cHRM",b"sRGB",b"pHYs",b"sBIT",b"bKGD"}
+    seen_header=False;seen_data=False
+    while offset+12<=len(payload):
+        length=struct.unpack_from(">I",payload,offset)[0];kind=payload[offset+4:offset+8]
+        end=offset+12+length
+        if end>len(payload) or kind not in allowed:
+            return False
+        data=payload[offset+8:offset+8+length]
+        if zlib.crc32(kind+data)&0xffffffff != struct.unpack_from(">I",payload,offset+8+length)[0]:
+            return False
+        if not seen_header:
+            if kind!=b"IHDR" or length!=13:return False
+            width,height=struct.unpack_from(">II",data)
+            if not (0<width<=4096 and 0<height<=4096):return False
+            seen_header=True
+        elif kind==b"IHDR":return False
+        if kind==b"IDAT":seen_data=True
+        if kind==b"IEND":return length==0 and seen_header and seen_data and end==len(payload)
+        offset=end
+    return False
+
+
 def matches_manifest(relative: str, payload: bytes) -> bool:
     if not relative.startswith(IMAGE_DIR) or not relative.endswith(".png"):
         return False
     entry = approved_images().get(Path(relative).name)
     if not entry:
         return False
-    if payload[:8] != PNG_MAGIC or len(payload) > MAX_IMAGE_BYTES:
+    if len(payload) > MAX_IMAGE_BYTES or not metadata_free_png(payload):
         return False
-    return entry.get("bytes") == len(payload) and \
-        entry.get("sha256") == hashlib.sha256(payload).hexdigest()
+    review=entry.get("privacy_review", {})
+    return (isinstance(review, dict) and review.get("source") == "synthetic_or_redacted"
+        and review.get("visual_reviewed") is True
+        and entry.get("bytes") == len(payload)
+        and entry.get("sha256") == hashlib.sha256(payload).hexdigest())
 
 
 secrets = [
@@ -66,9 +102,14 @@ for path in paths:
         continue
     # Approved mockups are larger than ordinary text files but stay bounded.
     size_limit = MAX_IMAGE_BYTES if rel.startswith(IMAGE_DIR) else 2_000_000
-    if not path.is_file() or path.stat().st_size > size_limit:
-        continue
-    b = path.read_bytes()
+    if path.is_symlink() or not path.is_file():
+        bad.append((rel,"non-regular or missing candidate file"));continue
+    try:
+        if path.stat().st_size > size_limit:
+            bad.append((rel,"oversized payload requires explicit safe review"));continue
+        b=path.read_bytes()
+    except OSError:
+        bad.append((rel,"unreadable candidate payload"));continue
     if b"\0" in b[:2048]:
         if matches_manifest(rel, b):
             continue
@@ -94,9 +135,12 @@ for path in paths:
         if regex.search(content):
             bad.append((rel, name))
     for match in emails.finditer(content):
-        if not match.group(0).lower().endswith("@users.noreply.github.com"):
+        line=content[content.rfind("\n",0,match.start())+1:content.find("\n",match.end()) if content.find("\n",match.end())!=-1 else len(content)]
+        if not allowed_email(match.group(0),rel,line):
             bad.append((rel, "personal/contact email"))
             break
+    for number,category in extra_privacy_findings(content,rel):
+        bad.append((f"{rel}:{number}",category))
     for match in ips.finditer(content):
         raw = match.group(0)
         try:
@@ -108,8 +152,17 @@ for path in paths:
             break
     if re.search(r"\b(?:imei|serial.?number|router.?password)\s*[:=]\s*[A-Za-z0-9]{12,}", content, re.I):
         bad.append((rel, "possible unique device credential"))
+# Exact commit metadata is also part of a public Git object, even if not in
+# release archives. Never print author/committer contact values.
+try:
+    meta=subprocess.check_output(["git","-C",str(ROOT),"show","-s","--format=%ae%x00%ce","HEAD"],text=True).strip().split("\0")
+    if len(meta)!=2 or not all(safe_author_email(x) for x in meta):bad.append(("git HEAD metadata","author/committer contact identity requires review"))
+except (OSError,subprocess.CalledProcessError):bad.append(("git HEAD metadata","cannot verify release author/committer metadata"))
 if bad:
     for rel, kind in sorted(set(bad)):
+        rel=emails.sub("[REDACTED_EMAIL]",rel)
+        rel=ips.sub("[REDACTED_IP]",rel)
+        rel=re.sub(r"-100\d{7,15}","[REDACTED_ROUTE]",rel)
         print(f"PUBLIC CONTENT CHECK FAILED: {rel}: {kind}", file=sys.stderr)
     sys.exit(1)
 print(f"Public content guard OK: {len(paths)} repository files inspected")

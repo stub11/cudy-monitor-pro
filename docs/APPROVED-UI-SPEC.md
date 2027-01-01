@@ -1,10 +1,5 @@
 # Approved UI specification — Cudy Monitor Pro
-Approved: 2026-11-08, revised 2026-12-04. Primary references are pinned in
-`docs/references/approved-ui/` with SHA-256 in `manifest.json`:
-`monitor-pro-dashboard-1.3.0.png` (dashboard) and `monitor-pro-services-1.3.0.png` (service manager).
-The earlier user-provided `8237.png` (1536x1024,
-SHA-256 `89d5701f72b24358a9d26574c7e2db99f0b45cf29a7905362b7540732180331a`) stays as the
-historical origin of the visual style; it is not stored in this repository.
+The approved visual reference remains in the private design workspace. Public image assets are withheld until an explicitly synthetic/redacted visual review is complete. This document preserves the approved textual layout requirements.
 
 ## Non-negotiable appearance
 Dark navy dashboard with luminous blue/cyan/purple/green accents, soft outlines, rounded cards, careful information hierarchy, desktop left sidebar, responsive mobile dashboard. Preserve existing functional capabilities; do not replace with mockups.

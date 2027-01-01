@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -24,8 +27,8 @@ test('after addressed question bot asks next missing datum then interprets exact
  const envKeys=['CUDY_TELEGRAM_BOT_TOKEN','CUDY_TELEGRAM_CHAT_ID','CUDY_TELEGRAM_TOPIC_ID',
   'STORAGE_KV_REST_API_URL','STORAGE_KV_REST_API_TOKEN','UPSTASH_REDIS_REST_URL','UPSTASH_REDIS_REST_TOKEN'];
  const old=Object.fromEntries(envKeys.map(k=>[k,process.env[k]]));const originalFetch=global.fetch;
- Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',CUDY_TELEGRAM_CHAT_ID:'-1003834368989',
- CUDY_TELEGRAM_TOPIC_ID:'87621',STORAGE_KV_REST_API_URL:'https://redis.invalid',
+ Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',CUDY_TELEGRAM_CHAT_ID:'-1000000000001',
+ CUDY_TELEGRAM_TOPIC_ID:'4242',STORAGE_KV_REST_API_URL:'https://redis.invalid',
  STORAGE_KV_REST_API_TOKEN:'fixture'});
  delete process.env.UPSTASH_REDIS_REST_URL;delete process.env.UPSTASH_REDIS_REST_TOKEN;
  let seq=123450,admin=true;
@@ -46,10 +49,10 @@ test('after addressed question bot asks next missing datum then interprets exact
   return {ok:true,json:async()=>({ok:true,result:method==='getChatMember'?{status:admin?'administrator':'member'}:{message_id:out.length+100}})};
  };
  const secret=crypto.createHash('sha256').update('fixture|cudyapp-topic-webhook-v1').digest('hex');
- async function say(text,user=77,topic=87621,reply=null){
+ async function say(text,user=77,topic=4242,reply=null){
   const id=++seq, res={statusCode:200,setHeader(){},end(){}};
   const message={message_id:id,message_thread_id:topic,text,from:{id:user,is_bot:false},
-    chat:{id:-1003834368989,type:'supergroup'}};
+    chat:{id:-1000000000001,type:'supergroup'}};
   if(reply)message.reply_to_message={message_id:reply,message_thread_id:topic,
     from:{id:77,is_bot:false},text:'Обновление не работает'};
   await webhook({method:'POST',headers:{'x-telegram-bot-api-secret-token':secret},
@@ -57,7 +60,7 @@ test('after addressed question bot asks next missing datum then interprets exact
   assert.equal(res.statusCode,200);
  }
  try {
-  await say('/cudy_ask_update',55,87621,8888);
+  await say('/cudy_ask_update',55,4242,8888);
   const send=()=>out.filter(x=>x.method==='sendMessage').map(x=>x.input);
   assert.equal(send().length,1);
   assert.equal(send()[0].reply_to_message_id,8888);
@@ -74,7 +77,7 @@ test('after addressed question bot asks next missing datum then interprets exact
   await say('available: false',77);
   assert.match(send().at(-1).text,/отличается от установленного файла/u);
   assert.equal(send().at(-1).reply_to_message_id,seq);
-  assert.equal(send().at(-1).message_thread_id,87621);
+  assert.equal(send().at(-1).message_thread_id,4242);
   assert.equal([...store.values()].some(x=>typeof x==='string'&&x.includes('Обновление не работает')),false);
   const count=send().length;
   await say('latest: 1.2.11',99,87622);

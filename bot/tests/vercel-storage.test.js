@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -18,8 +21,8 @@ test('Vercel Marketplace STORAGE_KV credentials enable flood storage', async () 
   process.env.STORAGE_KV_REST_API_URL='https://storage-test.invalid';
   process.env.STORAGE_KV_REST_API_TOKEN='test-key';
   process.env.CUDY_TELEGRAM_BOT_TOKEN=token;
-  process.env.CUDY_TELEGRAM_CHAT_ID='-1003834368989';
-  process.env.CUDY_TELEGRAM_TOPIC_ID='87621';
+  process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';
+  process.env.CUDY_TELEGRAM_TOPIC_ID='4242';
   global.fetch=async(url,opts)=>{
     calls.push({url,auth:opts.headers.authorization,body:JSON.parse(opts.body)});
     if(url==='https://storage-test.invalid')
@@ -27,8 +30,8 @@ test('Vercel Marketplace STORAGE_KV credentials enable flood storage', async () 
     return {ok:true,json:async()=>({ok:true,result:true})};
   };
   try {
-    const update={update_id:99001,message:{message_id:8081,message_thread_id:87621,
-      text:'Тестовое сообщение без ключевых фраз',chat:{id:-1003834368989,type:'supergroup'},
+    const update={update_id:99001,message:{message_id:8081,message_thread_id:4242,
+      text:'Тестовое сообщение без ключевых фраз',chat:{id:-1000000000001,type:'supergroup'},
       from:{id:42,first_name:'test',is_bot:false}}};
     const res={statusCode:200,setHeader(){},end(){}};
     await handler({method:'POST',headers:{'x-telegram-bot-api-secret-token':secret},body:update},res);

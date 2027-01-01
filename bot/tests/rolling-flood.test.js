@@ -1,12 +1,15 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const handler = require('../api/webhook.js');
 const TOKEN = 'fixture-not-real-token';
 const SECRET = crypto.createHash('sha256').update(TOKEN+'|cudyapp-topic-webhook-v1').digest('hex');
-const GROUP = '-1003834368989';
-const TOPIC = 87621;
+const GROUP = '-1000000000001';
+const TOPIC = 4242;
 function fixture(messageId) {
   return {update_id: 5000+messageId, message:{
     message_id:messageId,message_thread_id:TOPIC,text:'Обычное сообщение',
@@ -54,7 +57,7 @@ test('rolling window counts exact topic and removes seventh message without text
     assert.equal(deletes,1,'only seventh message should be removed');
     const evalCommands=commands.filter(c=>c[0]==='EVAL');
     assert.ok(evalCommands.every(c=>c[2]==='1'));
-    assert.ok(evalCommands.every(c=>c[3].includes(':87621:123')));
+    assert.ok(evalCommands.every(c=>c[3].includes(':4242:123')));
     assert.ok(evalCommands.every(c=>c[1].includes('ZREMRANGEBYSCORE')));
     assert.ok(evalCommands.every(c=>c[1].includes('ZCARD')));
     assert.equal(new Set(evalCommands.map(c=>c[6])).size,7,'unique per-message markers');

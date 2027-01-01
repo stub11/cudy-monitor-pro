@@ -1,10 +1,13 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const index=require('../lib/tester-message-index.js');
 const n6=require('../lib/netis-n6-followup.js');
 
-const base={message_id:1234,chat:{id:-1003834368989},message_thread_id:87621,
+const base={message_id:1234,chat:{id:-1000000000001},message_thread_id:4242,
  from:{id:123,is_bot:false}};
 const report=[
  "Netis N6 OpenWrt",
@@ -23,7 +26,7 @@ test('index only relevant incoming tester reports and no message contents',()=>{
  assert.equal(index.TTL_SECONDS,604800);
  assert.match(index.keyFor(base),/123$/);
  const data=JSON.parse(index.metadata(base));
- assert.deepEqual(data,{message_id:1234,chat_id:-1003834368989,topic_id:87621,user_id:123});
+ assert.deepEqual(data,{message_id:1234,chat_id:-1000000000001,topic_id:4242,user_id:123});
  assert.equal(index.metadata(base).includes('Netis N6'),false);
 });
 test('recognize tester replying to original bot prompt without assuming a user ID',()=>{

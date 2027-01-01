@@ -1,3 +1,9 @@
+
+# Explicit synthetic route inputs; no production environment or credentials.
+import os as _fixture_os
+_fixture_os.environ["CUDY_TELEGRAM_CHAT_ID"]="-1000000000001"
+_fixture_os.environ["CUDY_TELEGRAM_TOPIC_ID"]="4242"
+_fixture_os.environ["CUDY_NETIS_N6_APK_MESSAGE_ID"]="7777"
 import importlib.util
 import json
 import os
@@ -22,8 +28,8 @@ class NetisTesterFollowupTests(TestCase):
     def test_actual_reply_to_document_in_monitor_topic(self):
         fake = MagicMock()
         fake.read.return_value = json.dumps({"ok": True, "result": {
-            "message_id": 96543, "message_thread_id": 87621,
-            "reply_to_message": {"message_id": 96253}
+            "chat":{"id":-1000000000001},"message_id": 96543, "message_thread_id": 4242,
+            "reply_to_message": {"message_id": 7777}
         }}).encode()
         ctx = MagicMock()
         ctx.__enter__.return_value = fake
@@ -31,10 +37,10 @@ class NetisTesterFollowupTests(TestCase):
             self.assertEqual(n6.send("fake"), 96543)
             req = url.call_args.args[0]
             payload = json.loads(req.data)
-            self.assertEqual(payload["chat_id"], "-1003834368989")
-            self.assertEqual(payload["message_thread_id"], 87621)
+            self.assertEqual(payload["chat_id"], "-1000000000001")
+            self.assertEqual(payload["message_thread_id"], 4242)
             self.assertEqual(payload["reply_parameters"], {
-                "message_id": 96253, "allow_sending_without_reply": False
+                "message_id": 7777, "allow_sending_without_reply": False
             })
             self.assertIn("/sendMessage", req.full_url)
 
@@ -45,8 +51,8 @@ class NetisTesterFollowupTests(TestCase):
             raise AssertionError("No further calls expected")
         with patch.dict(os.environ, {
             "GH_TOKEN": "fake", "CUDY_TELEGRAM_BOT_TOKEN": "fake",
-            "CUDY_TELEGRAM_CHAT_ID": n6.CHAT_ID,
-            "CUDY_TELEGRAM_TOPIC_ID": str(n6.TOPIC_ID),
+            "CUDY_TELEGRAM_CHAT_ID": "-1000000000001",
+            "CUDY_TELEGRAM_TOPIC_ID": str(4242),
         }), patch.object(n6, "github_request", side_effect=github), \
              patch.object(n6, "send") as send:
             self.assertEqual(n6.main(), 0)
@@ -55,8 +61,8 @@ class NetisTesterFollowupTests(TestCase):
     def test_wrong_topic_rejects_without_external_calls(self):
         with patch.dict(os.environ, {
             "GH_TOKEN": "fake", "CUDY_TELEGRAM_BOT_TOKEN": "fake",
-            "CUDY_TELEGRAM_CHAT_ID": n6.CHAT_ID,
-            "CUDY_TELEGRAM_TOPIC_ID": "1",
+            "CUDY_TELEGRAM_CHAT_ID": "-1000000000001",
+            "CUDY_TELEGRAM_TOPIC_ID": "invalid-topic",
         }), patch.object(n6, "github_request") as gh:
             with self.assertRaises(n6.PublisherError):
                 n6.main()

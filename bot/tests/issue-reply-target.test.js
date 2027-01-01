@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -16,9 +19,9 @@ test('strict issue target syntax and minimal metadata validation',()=>{
     {messageId:450,testerId:77});
   assert.equal(targets.parseMapping('{"messageId":0,"testerId":77}'),null);
   assert.equal(targets.parseMapping('{"messageId":450,"testerId":77,"text":"secret"}')?.messageId,450);
-  assert.equal(targets.validMessage({message_id:5,from:{id:77}},87621),true);
-  assert.equal(targets.validMessage({message_id:5,from:{id:77,is_bot:true}},87621),false);
-  assert.equal(targets.validMessage({message_id:5,message_thread_id:123,from:{id:77}},87621),false);
+  assert.equal(targets.validMessage({message_id:5,from:{id:77}},4242),true);
+  assert.equal(targets.validMessage({message_id:5,from:{id:77,is_bot:true}},4242),false);
+  assert.equal(targets.validMessage({message_id:5,message_thread_id:123,from:{id:77}},4242),false);
   assert.match(targets.replyText(71),/issues\/71/);
 });
 
@@ -27,8 +30,8 @@ test('admin binds an Issue to one tester and replies to that message, not just t
   'STORAGE_KV_REST_API_URL','STORAGE_KV_REST_API_TOKEN','UPSTASH_REDIS_REST_URL','UPSTASH_REDIS_REST_TOKEN'];
   const oldEnv=Object.fromEntries(vars.map(k=>[k,process.env[k]]));
   const oldFetch=global.fetch;
-  Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',CUDY_TELEGRAM_CHAT_ID:'-1009876543210',
-    CUDY_TELEGRAM_TOPIC_ID:'87621',STORAGE_KV_REST_API_URL:'https://redis.fixture.invalid',
+  Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',CUDY_TELEGRAM_CHAT_ID:'-1000000000004',
+    CUDY_TELEGRAM_TOPIC_ID:'4242',STORAGE_KV_REST_API_URL:'https://redis.fixture.invalid',
     STORAGE_KV_REST_API_TOKEN:'fixture'});
   delete process.env.UPSTASH_REDIS_REST_URL;
   delete process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -58,11 +61,11 @@ test('admin binds an Issue to one tester and replies to that message, not just t
     .update('fixture|cudyapp-topic-webhook-v1').digest('hex');
   const say=async(text,options={})=>{
     const source=options.source;
-    const msg={message_id:++id,message_thread_id:options.topic||87621,text,
-      chat:{id:-1009876543210,type:'supergroup'},
+    const msg={message_id:++id,message_thread_id:options.topic||4242,text,
+      chat:{id:-1000000000004,type:'supergroup'},
       from:{id:options.user||55,is_bot:false}};
     if(source)msg.reply_to_message={message_id:source.messageId,
-      message_thread_id:source.topic||87621,from:{id:source.user||77,is_bot:!!source.isBot}};
+      message_thread_id:source.topic||4242,from:{id:source.user||77,is_bot:!!source.isBot}};
     const response={statusCode:200,setHeader(){},end(){}};
     await handler({method:'POST',headers:{'x-telegram-bot-api-secret-token':secret},
       body:{update_id:id,message:msg}},response);
@@ -80,7 +83,7 @@ test('admin binds an Issue to one tester and replies to that message, not just t
     assert.equal([...store.keys()].filter(x=>x.includes('issue-target')).length,0,
       'cannot bind a bot message');
     await say('/cudy_bind_issue 71',{source:{messageId:910}});
-    const key=targets.mappingKey(-1009876543210,87621,71);
+    const key=targets.mappingKey(-1000000000004,4242,71);
     assert.deepEqual(JSON.parse(store.get(key)),{messageId:910,testerId:77});
     assert.ok(timers.some(v=>v.includes(String(targets.TTL))));
     const before=out.length;
@@ -89,7 +92,7 @@ test('admin binds an Issue to one tester and replies to that message, not just t
     assert.equal(sends.length,1);
     assert.deepEqual(sends[0].body.reply_parameters,
       {message_id:910,allow_sending_without_reply:false});
-    assert.equal(sends[0].body.message_thread_id,87621);
+    assert.equal(sends[0].body.message_thread_id,4242);
     assert.equal(sends[0].body.disable_notification,true);
     assert.equal(sends[0].body.reply_to_message_id,undefined);
     assert.match(sends[0].body.text,/issues\/71/);
@@ -110,7 +113,7 @@ test('admin binds an Issue to one tester and replies to that message, not just t
     telegramReplyFails=false;
     assert.equal(out.filter(x=>x.method==='sendMessage'&&x.body.reply_parameters &&
       x.body.reply_parameters.message_id===911).length,1);
-    assert.ok(!store.has('cudy:issue-reply:lock:v1:-1009876543210:87621:73:911'));
+    assert.ok(!store.has('cudy:issue-reply:lock:v1:-1000000000004:4242:73:911'));
   }finally {
     global.fetch=oldFetch;
     for(const [k,v] of Object.entries(oldEnv)){

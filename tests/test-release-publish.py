@@ -33,7 +33,7 @@ def workdir():
 
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
-VERSION = "9.9.9"
+VERSION = "1.2.99"  # synthetic legacy version; 1.3.0+ explicitly blocked
 
 
 class FakeGitHub(rp.GitHub):
@@ -152,6 +152,39 @@ class VersionAndNotesTests(unittest.TestCase):
         stable = rp.render_body(VERSION, "stable", rp.reviewed_notes(VERSION))
         self.assertIn("stable", stable)
         self.assertNotIn("pre-release", stable)
+
+    def test_candidate_hard_block_even_with_notes_and_green_checks(self):
+        for version in ("1.3.0", "1.3.1", "2.0.0", "9.9.9", "1.03.0"):
+            with self.subTest(version=version), workdir() as name:
+                root = make_root(Path(name), version)
+                add_reviewed_notes(version)  # cannot override the gate
+                for channel in ("stable", "testing"):
+                    gh = FakeGitHub(base_rules())
+                    with self.assertRaisesRegex(rp.ReleaseError, "signed artifact and physical"):
+                        rp.plan_release(gh, root=root, sha=SHA, ref="refs/heads/main", channel=channel)
+                    self.assertEqual(gh.calls, [])
+                    plan = {"version": version, "channel": channel, "tags": rp.tags_for(version),
+                            "prerelease": channel == "testing", "sha": SHA, "notes": rp.reviewed_notes(version)}
+                    for dry in (False, True):
+                        with self.assertRaisesRegex(rp.ReleaseError, "signed artifact and physical"):
+                            rp.publish_release(gh, plan=plan, assets_dir=root / "missing", dry_run=dry, root=root)
+                    self.assertEqual(gh.calls, [])
+                    self.assertEqual(gh.uploads, [])
+                with self.assertRaisesRegex(rp.ReleaseError, "signed artifact and physical"):
+                    rp.require_plan_matches_source({"version": VERSION}, root)
+
+    def test_legacy_plan_cannot_publish_new_candidate_tags_or_mismatched_source(self):
+        with workdir() as name:
+            root = make_root(Path(name))
+            add_reviewed_notes()
+            gh = FakeGitHub(base_rules())
+            plan = {"version": VERSION, "channel": "testing", "tags": rp.tags_for("1.3.0"),
+                    "prerelease": True, "sha": SHA, "notes": rp.reviewed_notes(VERSION)}
+            with self.assertRaisesRegex(rp.ReleaseError, "inconsistent"):
+                rp.publish_release(gh, plan=plan, assets_dir=root / "missing", root=root)
+            self.assertEqual(gh.calls, [])
+            with self.assertRaisesRegex(rp.ReleaseError, "differs from reviewed source"):
+                rp.require_plan_matches_source({"version": "1.2.98"}, root)
 
     def test_digest_file_is_sorted_sha256sum_output(self):
         text = rp.digest_text({"b.bin": b"two", "a.bin": b"one"})
@@ -332,7 +365,7 @@ class PublishTests(unittest.TestCase):
         tmp, dist, plan = self.prepare()
         with tmp:
             gh = FakeGitHub(base_rules())
-            created = rp.publish_release(gh, plan=plan, assets_dir=dist, dry_run=True)
+            created = rp.publish_release(gh, plan=plan, assets_dir=dist, dry_run=True, root=dist.parent)
             self.assertEqual([item["tag"] for item in created],
                              [f"cudy-monitor-v{VERSION}", f"cudy-monitor-openwrt-v{VERSION}"])
             self.assertFalse([call for call in gh.calls if call[0] == "POST"])
@@ -342,7 +375,7 @@ class PublishTests(unittest.TestCase):
         tmp, dist, plan = self.prepare()
         with tmp:
             gh = FakeGitHub(base_rules())
-            created = rp.publish_release(gh, plan=plan, assets_dir=dist)
+            created = rp.publish_release(gh, plan=plan, assets_dir=dist, root=dist.parent)
         self.assertEqual(len(created), 2)
         self.assertTrue(all(item["prerelease"] for item in created))
         uploads = {name: size for name, size, _ in gh.uploads}
@@ -362,7 +395,7 @@ class PublishTests(unittest.TestCase):
         tmp, dist, plan = self.prepare(channel="stable")
         with tmp:
             gh = FakeGitHub(base_rules())
-            created = rp.publish_release(gh, plan=plan, assets_dir=dist)
+            created = rp.publish_release(gh, plan=plan, assets_dir=dist, root=dist.parent)
         self.assertFalse(created[0]["prerelease"])
         posts = [call for call in gh.calls if call[0] == "POST"]
         self.assertFalse(posts[0][2]["prerelease"])
@@ -374,7 +407,7 @@ class PublishTests(unittest.TestCase):
                 ("GET", f"releases/tags/cudy-monitor-v{VERSION}", 200, {"id": 1}),
             ]))
             with self.assertRaises(rp.ReleaseError) as error:
-                rp.publish_release(gh, plan=plan, assets_dir=dist)
+                rp.publish_release(gh, plan=plan, assets_dir=dist, root=dist.parent)
         self.assertIn("refusing to overwrite", str(error.exception))
         self.assertEqual(gh.uploads, [])
 
@@ -426,7 +459,7 @@ class PublishTests(unittest.TestCase):
         tmp, dist, plan = self.prepare(channel="stable")
         with tmp:
             gh = FakeGitHub(base_rules())
-            rp.publish_release(gh, plan=plan, assets_dir=dist)
+            rp.publish_release(gh, plan=plan, assets_dir=dist, root=dist.parent)
         posts = [call[2] for call in gh.calls if call[0] == "POST"]
         by_tag = {item["tag_name"]: item for item in posts}
         assert by_tag[f"cudy-monitor-v{VERSION}"]["make_latest"] == "true"

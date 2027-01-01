@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const config = require('../config.json');
@@ -43,12 +46,12 @@ test('probability is bounded, deterministic and respects full shutdown', () => {
 
 test('topic and group restrictions still reject unrelated messages', () => {
   const oldChat=process.env.CUDY_TELEGRAM_CHAT_ID, oldTopic=process.env.CUDY_TELEGRAM_TOPIC_ID;
-  process.env.CUDY_TELEGRAM_CHAT_ID='-1003834368989';
-  process.env.CUDY_TELEGRAM_TOPIC_ID='87621';
+  process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';
+  process.env.CUDY_TELEGRAM_TOPIC_ID='4242';
   try {
-    assert.equal(targetChat({id:-1003834368989,type:'supergroup'}),true);
-    assert.equal(targetChat({id:-1003834368988,type:'supergroup'}),false);
-    assert.equal(targetTopic({message_thread_id:87621}),true);
+    assert.equal(targetChat({id:-1000000000001,type:'supergroup'}),true);
+    assert.equal(targetChat({id:-1000000000003,type:'supergroup'}),false);
+    assert.equal(targetTopic({message_thread_id:4242}),true);
     assert.equal(targetTopic({message_thread_id:87622}),false);
     assert.equal(targetTopic({}),false);
   } finally {

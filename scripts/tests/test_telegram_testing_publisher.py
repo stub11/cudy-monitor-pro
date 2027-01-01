@@ -1,3 +1,9 @@
+
+# Explicit synthetic route inputs; no production environment or credentials.
+import os as _fixture_os
+_fixture_os.environ["CUDY_TELEGRAM_CHAT_ID"]="-1000000000001"
+_fixture_os.environ["CUDY_TELEGRAM_TOPIC_ID"]="4242"
+_fixture_os.environ["CUDY_NETIS_N6_APK_MESSAGE_ID"]="7777"
 import importlib.util
 from pathlib import Path
 from unittest import TestCase, main
@@ -108,14 +114,14 @@ class TestingPublisherTests(TestCase):
     def test_telegram_payload_stays_in_exact_monitor_topic(self):
         from unittest.mock import MagicMock
         response=MagicMock()
-        response.read.return_value=b'{"ok":true,"result":{"message_id":57,"message_thread_id":87621}}'
+        response.read.return_value=b'{"ok":true,"result":{"chat":{"id":-1000000000001},"message_id":57,"message_thread_id":4242}}'
         ctx=MagicMock();ctx.__enter__.return_value=response
         with patch.object(publisher,"urlopen",return_value=ctx) as opener:
-            message_id=publisher.telegram_send("fake-token",publisher.GROUP_ID,87621,"test",{})
+            message_id=publisher.telegram_send("fake-token","-1000000000001",4242,"test",{})
         self.assertEqual(message_id,57)
         sent=json.loads(opener.call_args.args[0].data)
-        self.assertEqual(sent["chat_id"],"-1003834368989")
-        self.assertEqual(sent["message_thread_id"],87621)
+        self.assertEqual(sent["chat_id"],"-1000000000001")
+        self.assertEqual(sent["message_thread_id"],4242)
         self.assertTrue(sent["disable_notification"])
         self.assertEqual(sent["parse_mode"],"HTML")
 
@@ -147,10 +153,10 @@ class TestingPublisherTests(TestCase):
 
     def test_no_secrets_or_wrong_topic_fails_early(self):
         env={"GH_TOKEN":"gh","CUDY_TELEGRAM_BOT_TOKEN":"bot",
-             "CUDY_TELEGRAM_CHAT_ID":"-1003834368989",
-             "CUDY_TELEGRAM_TOPIC_ID":"87622"}
+             "CUDY_TELEGRAM_CHAT_ID":"-1000000000001",
+             "CUDY_TELEGRAM_TOPIC_ID":"invalid-topic"}
         with patch.dict("os.environ",env),patch.object(publisher,"github_request") as gh:
-            with self.assertRaisesRegex(publisher.PublisherError,"mismatched"):
+            with self.assertRaisesRegex(publisher.PublisherError,"Exact private numeric"):
                 publisher.main()
             gh.assert_not_called()
 

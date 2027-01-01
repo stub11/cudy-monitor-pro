@@ -4,7 +4,12 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from telegram_release_publisher import require_topic, PublisherError
 from urllib.parse import urlparse
+import re
 from urllib.request import Request, urlopen
 
 SALT = "|cudyapp-topic-webhook-v1"
@@ -15,7 +20,7 @@ def validate_url(value: str) -> str:
     if (
         parsed.scheme != "https"
         or not parsed.hostname
-        or not parsed.hostname.endswith(".vercel.app")
+        or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}\.vercel\.app", parsed.hostname)
         or parsed.path != "/api/webhook"
         or parsed.query
         or parsed.fragment
@@ -23,11 +28,12 @@ def validate_url(value: str) -> str:
         or parsed.password
         or parsed.port
     ):
-        raise ValueError("Webhook URL must be https://<project>.vercel.app/api/webhook")
+        raise ValueError("Explicit private HTTPS Vercel webhook URL required")
     return value
 
 
 def register(token: str, url: str):
+    require_topic()
     validate_url(url)
     if not token:
         raise ValueError("CUDY_TELEGRAM_BOT_TOKEN must be configured in Actions secrets")

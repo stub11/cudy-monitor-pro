@@ -109,7 +109,7 @@ done
 # Detection failure must never stop an already running monitor.
 SELECTED_IP=127.0.0.1
 if [ "$MODE" = --lan ]; then
-    SELECTED_IP=$(/bin/sh "$TMP/detect-lan.sh" detect) || exit 1
+    SELECTED_IP=$(/bin/sh "$TMP/detect-lan.sh" detect) || { [ ! -e /opt/etc/cudy-monitor/bind ] || exit 1; SELECTED_IP=127.0.0.1; echo "Home LAN unverified: new installation uses loopback maintenance only." >&2; }
 elif [ "$MODE" = --bind-ip ]; then
     SELECTED_IP=$(/bin/sh "$TMP/detect-lan.sh" validate "$EXPLICIT_IP") || exit 1
 fi
@@ -118,6 +118,7 @@ BIN=/opt/bin/cudy-monitor-pro
 INIT=/opt/etc/init.d/S99cudy-monitor
 UPD=/opt/share/cudy-monitor/update.sh
 META=/opt/share/cudy-monitor/VERSION
+DETECT=/opt/share/cudy-monitor/detect-lan.sh
 BIND=/opt/etc/cudy-monitor/bind
 PREV="$BIN.previous"
 PROCD=/etc/init.d/cudy-monitor-pro
@@ -151,6 +152,7 @@ backup init "$INIT"
 backup updater "$UPD"
 backup version "$META"
 backup bind "$BIND"
+backup detect "$DETECT"
 backup previous "$PREV"
 if [ "$OPENWRT" = 1 ]; then backup procd "$PROCD"; fi
 COMMITTED=0
@@ -165,6 +167,7 @@ finish() {
         restore updater "$UPD"
         restore version "$META"
         restore bind "$BIND"
+        restore detect "$DETECT"
         restore previous "$PREV"
         if [ "$OPENWRT" = 1 ]; then
             [ "$PROCD_WAS_ENABLED" = 1 ] || [ ! -x "$PROCD" ] || "$PROCD" disable >/dev/null 2>&1 || true
@@ -180,15 +183,23 @@ finish() {
 }
 trap finish EXIT
 chmod 700 /opt/etc/cudy-monitor
-# Version 0.4.4+ runs without a login token; preserve any legacy token file but do not use it.
+# Preserve all legacy token/authentication files; new runtime verifies home LAN independently.
 # Explicit --lan/--bind-ip refresh an existing stale bind; --local preserves it.
 if [ ! -f "$BIND" ] || [ "$MODE" = --lan ] || [ "$MODE" = --bind-ip ]; then
     write_atomic "$BIND" "$SELECTED_IP:8237" 600 || { echo "Cannot safely save LAN bind" >&2; exit 1; }
 fi
 chmod 600 /opt/etc/cudy-monitor/bind
+CURRENT_BIND=$(cat "$BIND")
+case "$CURRENT_BIND" in
+  127.0.0.1:8237) ;;
+  *:8237) /bin/sh "$TMP/detect-lan.sh" validate "${CURRENT_BIND%:8237}" >/dev/null || echo "Existing bind preserved but Home verification failed: unauthenticated LAN access is denied by the new runtime." >&2 ;;
+  *) echo "Existing bind preserved; unsupported binding requires owner correction. Unsafe wildcard is rejected by the new runtime." >&2 ;;
+esac
 cp "$TMP/monitor" /opt/bin/cudy-monitor-pro
 chmod 755 /opt/bin/cudy-monitor-pro
 cp "$TMP/update.sh" /opt/share/cudy-monitor/update.sh
+cp "$TMP/detect-lan.sh" "$DETECT"
+chmod 755 "$DETECT"
 cp "$TMP/S99cudy-monitor" /opt/etc/init.d/S99cudy-monitor
 chmod 755 /opt/etc/init.d/S99cudy-monitor
 if [ "$OPENWRT" = 1 ]; then

@@ -64,12 +64,7 @@ ACTUAL_SHA256=$(sha256sum "$TARGET" | awk '{print $1}')
 echo "SHA256 verified: $ACTUAL_SHA256"
 echo "Installing verified OpenWrt APK..."
 apk add --allow-untrusted "$TARGET" || die "apk installation failed."
-echo "Configuring LAN access..."
-if ! cudy-monitor-lan --lan; then
-  echo "LAN detection ambiguous. Monitor is installed, but local-only access may be in effect." >&2
-  echo "Use: ip -4 addr show; cudy-monitor-lan --bind-ip YOUR_ROUTER_LAN_IP" >&2
-  exit 1
-fi
+echo "Existing bind preserved; package post-install configures only new installations."
 BIND=$(head -n 1 /etc/cudy-monitor-pro/bind)
 case "$BIND" in *[!0-9.:]*|*:*:*) die "Invalid stored LAN bind." ;; esac
 URL="http://$BIND/"

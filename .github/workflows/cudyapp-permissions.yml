@@ -20,5 +20,7 @@ jobs:
       - name: Verify membership, message deletion rights and webhook state
         env:
           CUDY_TELEGRAM_BOT_TOKEN: ${{ secrets.CUDY_TELEGRAM_BOT_TOKEN }}
-          CUDY_TELEGRAM_CHAT_ID: \${{ secrets.CUDY_TELEGRAM_CHAT_ID }}
+          CUDY_TELEGRAM_CHAT_ID: ${{ secrets.CUDY_TELEGRAM_CHAT_ID }}
+          CUDY_TELEGRAM_TOPIC_ID: ${{ secrets.CUDY_TELEGRAM_TOPIC_ID }}
+          CUDYAPP_WEBHOOK_URL: ${{ secrets.CUDYAPP_WEBHOOK_URL }}
         run: python bot/scripts/check_telegram_permissions.py

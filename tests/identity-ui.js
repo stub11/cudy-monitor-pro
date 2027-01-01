@@ -1,0 +1,15 @@
+'use strict';
+const assert=require('node:assert/strict');const fs=require('node:fs');const vm=require('node:vm');const path=require('node:path');
+const html=fs.readFileSync(path.join(__dirname,'../cudy-monitor/web/index.html'),'utf8');
+const source=html.slice(html.indexOf('function identityText('),html.indexOf('async function poll(){'));
+assert.ok(source.includes('function renderIdentity('));
+assert.ok(!html.includes('id="routermodel">ARM64 · Entware')&&!html.includes('<span class="status">● KeeneticOS'));
+const nodes={};const el=id=>nodes[id]??=( {textContent:'',title:'',removeAttribute(key){this[key]='';}} );const context=vm.createContext({el});vm.runInContext(source,context);
+const field=value=>({value,availability:value===null?'unknown':'available'});
+const render=d=>{context.input=d;vm.runInContext('renderIdentity(input)',context);return Object.fromEntries(Object.entries(nodes).map(([id,node])=>[id,node.textContent]));};
+let result=render({identity:{schema_version:1,sample_age_sec:1,model:field('Netis N6'),platform:field('OpenWrt'),firmware:field('OpenWrt'),firmware_version:field('25.12.6'),architecture:field('MIPSEL'),userland_abi:field('mipsel-32'),installation:field('native_apk_runtime')}});
+assert.match(result.identityabi,/MIPSEL.*mipsel-32.*регистрация не проверена/u);assert.match(result.viewsubtitle,/Netis N6.*OpenWrt 25\.12\.6/u);assert.doesNotMatch(result.viewsubtitle,/Keenetic|ARM64/u);
+result=render({model:'ARM64 router',platform:'Unknown platform'});assert.match(result.routermodel,/Модель не определена/u);assert.doesNotMatch(result.identityabi,/ARM64|Entware/u);
+result=render({identity:{sample_age_sec:100,model:field('Old model')}});assert.match(result.identityabi,/устарели/u);assert.doesNotMatch(result.viewsubtitle,/Old model/u);
+result=render({identity:{sample_age_sec:0,model:field(null),architecture:field(null),installation:field(null),monitor_abi:field('x86_64-64-le')}});assert.match(result.identityabi,/Архитектура не определена/u);assert.doesNotMatch(result.identityabi,/x86_64/u);
+console.log('PASS identity presentation: MIPSEL, legacy unknown, stale and distinct process ABI');

@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -13,9 +16,9 @@ test('match only explicit real Netis N6 monitor test reports',()=>{
   assert.equal(n6.isVolunteerReport('/cudy_ask_n6'),false);
   assert.equal(n6.isAdminCommand('/cudy_ask_n6@Cudyapp'),true);
   assert.equal(n6.isAdminCommand('/cudy_ask_n6 94831'),false);
-  assert.equal(n6.validTarget({message_id:101,from:{id:99,is_bot:false}},87621),true);
-  assert.equal(n6.validTarget({message_id:101,from:{id:99,is_bot:true}},87621),false);
-  assert.equal(n6.validTarget({message_id:101,from:{id:99},message_thread_id:87622},87621),false);
+  assert.equal(n6.validTarget({message_id:101,from:{id:99,is_bot:false}},4242),true);
+  assert.equal(n6.validTarget({message_id:101,from:{id:99,is_bot:true}},4242),false);
+  assert.equal(n6.validTarget({message_id:101,from:{id:99},message_thread_id:87622},4242),false);
 });
 
 test('manual command replies exactly to tester, auto to new tester report, never to bot',async()=>{
@@ -24,7 +27,7 @@ test('manual command replies exactly to tester, auto to new tester report, never
   const saved=Object.fromEntries(vars.map(x=>[x,process.env[x]]));
   const oldFetch=global.fetch;
   Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',
-    CUDY_TELEGRAM_CHAT_ID:'-1003834368989',CUDY_TELEGRAM_TOPIC_ID:'87621',
+    CUDY_TELEGRAM_CHAT_ID:'-1000000000001',CUDY_TELEGRAM_TOPIC_ID:'4242',
     STORAGE_KV_REST_API_URL:'https://redis.example.invalid',
     STORAGE_KV_REST_API_TOKEN:'fixture'});
   delete process.env.UPSTASH_REDIS_REST_URL;
@@ -46,15 +49,15 @@ test('manual command replies exactly to tester, auto to new tester report, never
     sent.push({method,body});
     return {ok:true,json:async()=>({ok:true,
       result:method==='getChatMember'?{status:role}:
-        method==='sendMessage'?{message_id:80000,message_thread_id:87621}:true})};
+        method==='sendMessage'?{message_id:80000,message_thread_id:4242}:true})};
   };
   const secret=crypto.createHash('sha256').update('fixture|cudyapp-topic-webhook-v1').digest('hex');
   const send=async(text,options={})=>{
     const id=++update;
-    const msg={chat:{type:'supergroup',id:-1003834368989},message_id:id,
-      message_thread_id:87621,from:{id:options.from||55,is_bot:false},text};
+    const msg={chat:{type:'supergroup',id:-1000000000001},message_id:id,
+      message_thread_id:4242,from:{id:options.from||55,is_bot:false},text};
     if(options.reply){
-      msg.reply_to_message={message_id:options.reply,message_thread_id:options.topic||87621,
+      msg.reply_to_message={message_id:options.reply,message_thread_id:options.topic||4242,
         from:{id:options.targetId||77,is_bot:!!options.isBot}};
     }
     const res={statusCode:200,setHeader(){},end(){}};
@@ -73,7 +76,7 @@ test('manual command replies exactly to tester, auto to new tester report, never
     assert.equal(direct.length,1);
     assert.deepEqual(direct[0].body.reply_parameters,
       {message_id:95123,allow_sending_without_reply:false});
-    assert.equal(direct[0].body.message_thread_id,87621);
+    assert.equal(direct[0].body.message_thread_id,4242);
     await send('/cudy_ask_n6',{reply:95123});
     assert.equal(sent.filter(x=>x.body?.reply_parameters).length,1,
       'same message follow-up is deduplicated');
@@ -117,7 +120,7 @@ test('QA parser accepts actual Netis N6 OpenWrt release and rejects wrong ABI',(
 });
 
 test('QA session only follows a bot reply to the exact latest prompt',()=>{
-  const message={chat:{id:-1003834368989},message_thread_id:87621,from:{id:77},
+  const message={chat:{id:-1000000000001},message_thread_id:4242,from:{id:77},
     reply_to_message:{message_id:400,from:{id:10,is_bot:true}}};
   const sk=n6.sessionKey(message);
   assert.match(sk,/77$/);
@@ -161,9 +164,9 @@ test('historical acknowledgement requires exact admin reply and valid full repor
  assert.equal(n6.isAckCommand('/cudy_ack_n6'),true);
  assert.equal(n6.isAckCommand('/cudy_ack_n6@Cudyapp'),true);
  assert.equal(n6.isAckCommand('/cudy_ack_n6 123'),false);
- assert.equal(n6.validTarget({message_id:123,from:{id:55,is_bot:false},message_thread_id:87621},87621),true);
- assert.equal(n6.validTarget({message_id:123,from:{id:55,is_bot:true},message_thread_id:87621},87621),false);
- assert.equal(n6.validTarget({message_id:123,from:{id:55,is_bot:false},message_thread_id:87622},87621),false);
+ assert.equal(n6.validTarget({message_id:123,from:{id:55,is_bot:false},message_thread_id:4242},4242),true);
+ assert.equal(n6.validTarget({message_id:123,from:{id:55,is_bot:true},message_thread_id:4242},4242),false);
+ assert.equal(n6.validTarget({message_id:123,from:{id:55,is_bot:false},message_thread_id:87622},4242),false);
  const report=n6.combinedTesterReport([
   "DISTRIB_RELEASE='25.12.6'",
   "DISTRIB_TARGET='ramips/mt7621'",

@@ -1,3 +1,9 @@
+
+# Explicit synthetic route inputs; no production environment or credentials.
+import os as _fixture_os
+_fixture_os.environ["CUDY_TELEGRAM_CHAT_ID"]="-1000000000001"
+_fixture_os.environ["CUDY_TELEGRAM_TOPIC_ID"]="4242"
+_fixture_os.environ["CUDY_NETIS_N6_APK_MESSAGE_ID"]="7777"
 import importlib.util
 from hashlib import sha256
 from io import BytesIO
@@ -73,7 +79,7 @@ class MipselDocumentTests(TestCase):
     def test_file_delivery_is_actual_document_to_topic(self):
         apk,_,_,_=fixture()
         result=MagicMock()
-        result.read.return_value=b'{"ok":true,"result":{"message_id":94899,"message_thread_id":87621}}'
+        result.read.return_value=b'{"ok":true,"result":{"chat":{"id":-1000000000001},"message_id":94899,"message_thread_id":4242}}'
         cm=MagicMock();cm.__enter__.return_value=result
         with patch.object(module,"urlopen",return_value=cm) as call:
             msg=module.send_document("dummy",apk,sha256(apk).hexdigest())
@@ -81,7 +87,7 @@ class MipselDocumentTests(TestCase):
         req=call.call_args.args[0]
         self.assertIn("/sendDocument",req.full_url)
         self.assertIn(b'filename="'+module.APK.encode()+b'"',req.data)
-        self.assertIn(b'name="message_thread_id"\r\n\r\n87621',req.data)
+        self.assertIn(b'name="message_thread_id"\r\n\r\n4242',req.data)
         self.assertIn(apk,req.data)
         self.assertIn(b"OTA",req.data)
         self.assertIn(b"application/octet-stream",req.data)
@@ -95,8 +101,8 @@ class MipselDocumentTests(TestCase):
             raise AssertionError("Should stop before downloads")
         with patch.dict("os.environ",{
             "GH_TOKEN":"fake","CUDY_TELEGRAM_BOT_TOKEN":"fake",
-            "CUDY_TELEGRAM_CHAT_ID":module.GROUP,
-            "CUDY_TELEGRAM_TOPIC_ID":str(module.TOPIC),
+            "CUDY_TELEGRAM_CHAT_ID":"-1000000000001",
+            "CUDY_TELEGRAM_TOPIC_ID":str(4242),
         }),patch.object(module,"github_request",side_effect=github),patch.object(module,"send_document") as send:
             self.assertEqual(module.main(),0)
             send.assert_not_called()
@@ -105,8 +111,8 @@ class MipselDocumentTests(TestCase):
     def test_wrong_topic_blocks_all_calls(self):
         with patch.dict("os.environ",{
             "GH_TOKEN":"fake","CUDY_TELEGRAM_BOT_TOKEN":"fake",
-            "CUDY_TELEGRAM_CHAT_ID":module.GROUP,
-            "CUDY_TELEGRAM_TOPIC_ID":"1234",
+            "CUDY_TELEGRAM_CHAT_ID":"-1000000000001",
+            "CUDY_TELEGRAM_TOPIC_ID":"invalid-topic",
         }),patch.object(module,"github_request") as gh:
             with self.assertRaises(module.PublisherError):
                 module.main()

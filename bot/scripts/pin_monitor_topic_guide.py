@@ -7,10 +7,12 @@ It never prints credentials, user identifiers, or group internals.
 import json
 import os
 import sys
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from telegram_release_publisher import require_topic, PublisherError
 from urllib.request import Request, urlopen
 
-CHAT_ID = "-1003834368989"
-TOPIC_ID = 87621
 TOKEN = os.environ.get("CUDY_TELEGRAM_BOT_TOKEN", "")
 
 WELCOME = """📌 Cudy Monitor Pro • CM Aurora — начните здесь
@@ -49,10 +51,11 @@ def telegram(method, payload):
     return reply["result"]
 
 def main():
+    chat_id, topic_id = require_topic()
     if not TOKEN:
         raise RuntimeError("Telegram secret is unavailable")
     me = telegram("getMe", {})
-    member = telegram("getChatMember", {"chat_id": CHAT_ID, "user_id": me["id"]})
+    member = telegram("getChatMember", {"chat_id": chat_id, "user_id": me["id"]})
     has_pin = member.get("status") == "creator" or (
         member.get("status") == "administrator"
         and bool(member.get("can_pin_messages"))
@@ -61,22 +64,20 @@ def main():
         raise RuntimeError("Bot lacks can_pin_messages permission; no message sent")
 
     sent = telegram("sendMessage", {
-        "chat_id": CHAT_ID,
-        "message_thread_id": TOPIC_ID,
+        "chat_id": chat_id,
+        "message_thread_id": topic_id,
         "text": WELCOME,
         "disable_notification": True,
         "disable_web_page_preview": True,
     })
-    if sent.get("message_thread_id") not in (TOPIC_ID, None):
+    if sent.get("message_thread_id") != topic_id or str((sent.get("chat") or {}).get("id", "")) != chat_id:
         raise RuntimeError("Sent message thread mismatch; pin aborted")
     message_id = sent["message_id"]
     telegram("pinChatMessage", {
-        "chat_id": CHAT_ID, "message_id": message_id,
+        "chat_id": chat_id, "message_id": message_id,
         "disable_notification": True,
     })
     print("SUCCESS: Welcome guide pinned inside CM Aurora topic.")
-    print("Pinned message ID:", message_id)
-    print("Topic link: https://t.me/zapret2keenetic/87621/" + str(message_id))
 
 if __name__ == "__main__":
     try:

@@ -37,7 +37,10 @@ set -eu
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
 mkdir -p /opt/etc/cudy-monitor /opt/var/run
 chmod 700 /opt/etc/cudy-monitor
-[ -f /opt/etc/cudy-monitor/bind ] || printf '127.0.0.1:8237\n' > /opt/etc/cudy-monitor/bind
+if [ ! -e /opt/etc/cudy-monitor/bind ]; then
+    HOME_IP=$(/opt/bin/cudy-monitor-pro --home-lan-detect entware) || HOME_IP=127.0.0.1
+    printf '%s:8237\n' "$HOME_IP" > /opt/etc/cudy-monitor/bind
+fi
 chmod 600 /opt/etc/cudy-monitor/bind
 if [ -f /etc/openwrt_release ] && [ -f /etc/rc.common ]; then
     cp /opt/share/cudy-monitor/openwrt-procd /etc/init.d/cudy-monitor-pro
@@ -45,8 +48,7 @@ if [ -f /etc/openwrt_release ] && [ -f /etc/rc.common ]; then
     /etc/init.d/cudy-monitor-pro enable
 fi
 /opt/etc/init.d/S99cudy-monitor restart
-echo "Cudy Monitor Pro installed. Default: http://127.0.0.1:8237/"
-echo "Set trusted LAN IP in /opt/etc/cudy-monitor/bind and restart to allow LAN access."
+echo "Cudy Monitor Pro installed; existing bind preserved; new bind uses verified Home or loopback maintenance."
 EOF
 cat > "$WORK/control/prerm" <<'EOF'
 #!/bin/sh

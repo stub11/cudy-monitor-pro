@@ -12,7 +12,7 @@ async function run(engine,label){
   const result=await page.evaluate(async()=>{
     const originalFetch=window.fetch;
     const status=await originalFetch('/api/status',{cache:'no-store'}).then(r=>r.json());
-    const fake={...status,service_actions_enabled:true,services:[
+    const fake={...status,auth_enabled:false,access_mode:'verified_lan',local_controls_available:true,local_nonce_required:true,device_inventory_access:'requires_auth',device_inventory_access_mode:'denied',service_actions_enabled:true,services:[
       {name:'D2K',detected:true,installed:true,pid:812,ram_mb:12.4,cpu_pct:2.0,uptime_sec:7200},
       {name:'DoQ',detected:false,installed:true,pid:null}
     ]};

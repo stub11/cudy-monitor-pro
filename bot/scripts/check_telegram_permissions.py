@@ -3,14 +3,24 @@
 import json
 import os
 import sys
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from telegram_release_publisher import require_topic, PublisherError
+from register_webhook import validate_url
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 token = os.environ.get("CUDY_TELEGRAM_BOT_TOKEN", "")
-chat = os.environ.get("CUDY_TELEGRAM_CHAT_ID", "@zapret2keenetic")
 if not token:
     print("BLOCKED: Telegram bot secret not available")
+    sys.exit(1)
+try:
+    chat, _topic = require_topic()
+    expected_webhook = validate_url(os.environ.get("CUDYAPP_WEBHOOK_URL", ""))
+except (PublisherError, ValueError):
+    print("BLOCKED: Exact private numeric route and deployment URL configuration required")
     sys.exit(1)
 
 def call(method, params=None):
@@ -29,11 +39,11 @@ def call(method, params=None):
 
 try:
     me = call("getMe")
-    print("Bot username:", me.get("username", "unknown"))
+    print("Bot identity verified")
     info = call("getWebhookInfo")
     configured = bool(info.get("url"))
     print("Webhook configured:", configured)
-    print("Webhook points to own Vercel:", info.get("url", "").startswith("https://cudyapp-community-bot.vercel.app/api/webhook"))
+    print("Webhook matches configured private deployment:", info.get("url", "") == expected_webhook)
     try:
         chat_info = call("getChat", {"chat_id": chat})
         print("Target chat type:", chat_info.get("type", "unknown"))

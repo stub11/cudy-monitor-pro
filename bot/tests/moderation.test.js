@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { checkMessage, selectReaction } = require('../lib/moderation.js');
@@ -34,19 +37,22 @@ test('webhook secret is derived without disclosing bot token', () => {
   assert.equal(webhook._test.equalSecret('wrong', secret), false);
 });
 
-test('only configured group and topic are processed', () => {
-  const chat = { type: 'supergroup', username: 'zapret2keenetic', id: -1001 };
-  const old = process.env.CUDY_TELEGRAM_CHAT_ID;
-  process.env.CUDY_TELEGRAM_CHAT_ID = '@zapret2keenetic';
-  try {
-    assert.equal(webhook._test.targetChat(chat), true);
-    assert.equal(webhook._test.targetChat({ ...chat, username: 'other' }), false);
-    assert.equal(webhook._test.targetTopic({ message_thread_id: 87621 }), true);
-    assert.equal(webhook._test.targetTopic({ message_thread_id: 999 }), false);
-  } finally {
-    if (old === undefined) delete process.env.CUDY_TELEGRAM_CHAT_ID;
-    else process.env.CUDY_TELEGRAM_CHAT_ID = old;
-  }
+test('only explicitly configured numeric forum and exact topic are processed', () => {
+  const chat={type:'supergroup',id:-1000000000001,username:'fixture_monitor_forum'};
+  const prior={...process.env};
+  try{
+    delete process.env.CUDY_TELEGRAM_CHAT_ID;delete process.env.CUDY_TELEGRAM_TOPIC_ID;delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+    assert.equal(webhook._test.targetChat(chat),false);assert.equal(webhook._test.targetTopic({message_thread_id:4242}),false);
+    process.env.CUDY_TELEGRAM_CHAT_ID='@fixture_monitor_forum';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';assert.equal(webhook._test.targetChat(chat),false);
+    process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';assert.equal(webhook._test.targetChat(chat),true);
+    assert.equal(webhook._test.targetChat({...chat,username:'other'}),true);
+    assert.equal(webhook._test.targetChat({...chat,id:-1000000000002}),false);
+    assert.equal(webhook._test.targetChat({...chat,type:'private'}),false);
+    assert.equal(webhook._test.targetTopic({message_thread_id:4242}),true);assert.equal(webhook._test.targetTopic({message_thread_id:'4242'}),false);
+    assert.equal(webhook._test.targetTopic({message_thread_id:999}),false);assert.equal(webhook._test.targetTopic({}),false);
+    process.env.TOPIC_ID='999';assert.equal(webhook._test.targetChat(chat),false);
+    delete process.env.CUDY_TELEGRAM_CHAT_ID;delete process.env.CUDY_TELEGRAM_TOPIC_ID;process.env.CHAT_ID='-1000000000001';process.env.TOPIC_ID='4242';assert.equal(webhook._test.targetChat(chat),true);
+  }finally{for(const key of ['CUDY_TELEGRAM_CHAT_ID','CUDY_TELEGRAM_TOPIC_ID','CHAT_ID','TOPIC_ID']){if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];}}
 });
 
 function fakeResponse() {
@@ -88,7 +94,7 @@ test('webhook does not process messages in another topic', async () => {
       method: 'POST',
       headers: { 'x-telegram-bot-api-secret-token': secret },
       body: { update_id: 99, message: {
-        chat: { type: 'supergroup', username: 'zapret2keenetic', id: -1001 },
+        chat: { type: 'supergroup', username: 'fixture_monitor_forum', id: -1001 },
         message_id: 4, message_thread_id: 999, from: { id: 12, is_bot: false },
         text: 'сука'
       } }

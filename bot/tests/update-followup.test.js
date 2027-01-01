@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -19,8 +22,8 @@ test('admin directs followup only to replied tester message, never other topics,
  const keys=['CUDY_TELEGRAM_BOT_TOKEN','CUDY_TELEGRAM_CHAT_ID','CUDY_TELEGRAM_TOPIC_ID',
   'STORAGE_KV_REST_API_URL','STORAGE_KV_REST_API_TOKEN','UPSTASH_REDIS_REST_URL','UPSTASH_REDIS_REST_TOKEN'];
  const previous=Object.fromEntries(keys.map(k=>[k,process.env[k]]));const previousFetch=global.fetch;
- Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',CUDY_TELEGRAM_CHAT_ID:'-1003834368989',
- CUDY_TELEGRAM_TOPIC_ID:'87621',STORAGE_KV_REST_API_URL:'https://redis.fixture.invalid',
+ Object.assign(process.env,{CUDY_TELEGRAM_BOT_TOKEN:'fixture',CUDY_TELEGRAM_CHAT_ID:'-1000000000001',
+ CUDY_TELEGRAM_TOPIC_ID:'4242',STORAGE_KV_REST_API_URL:'https://redis.fixture.invalid',
  STORAGE_KV_REST_API_TOKEN:'fixture'});
  delete process.env.UPSTASH_REDIS_REST_URL;delete process.env.UPSTASH_REDIS_REST_TOKEN;
  const stored=new Map(),out=[];let role='member',serial=86000;
@@ -43,11 +46,11 @@ test('admin directs followup only to replied tester message, never other topics,
  const secret=crypto.createHash('sha256').update('fixture|cudyapp-topic-webhook-v1').digest('hex');
  async function say(text,options={}){
   const id=++serial;
-  const msg={message_id:id,message_thread_id:options.topic||87621,text,
-    chat:{id:options.chat||-1003834368989,type:'supergroup'},
+  const msg={message_id:id,message_thread_id:options.topic||4242,text,
+    chat:{id:options.chat||-1000000000001,type:'supergroup'},
     from:{id:options.user||12,is_bot:false}};
   if(options.replyTo)msg.reply_to_message={
-   message_id:options.replyTo,message_thread_id:options.originalTopic||87621,
+   message_id:options.replyTo,message_thread_id:options.originalTopic||4242,
    from:{id:77,is_bot:false},text:'Кнопка обновить не активна'
   };
   const response={statusCode:200,setHeader(){},end(){}};
@@ -65,7 +68,7 @@ test('admin directs followup only to replied tester message, never other topics,
   const sent=out.filter(x=>x.method==='sendMessage');
   assert.equal(sent.length,1);
   assert.equal(sent[0].data.reply_to_message_id,43210,'exact tester message gets the reply');
-  assert.equal(sent[0].data.message_thread_id,87621);
+  assert.equal(sent[0].data.message_thread_id,4242);
   assert.equal(sent[0].data.disable_notification,true);
   assert.ok(!sent[0].data.text.includes('192.168.'),'bot does not request private IP');
   await say('/cudy_ask_update',{replyTo:43210});

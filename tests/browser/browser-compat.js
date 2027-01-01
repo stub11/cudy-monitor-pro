@@ -2,6 +2,7 @@
 // Browser-engine compatibility regression for Cudy Monitor Pro.
 // Chromium covers Brave's Chromium engine; WebKit approximates Safari, not iOS hardware.
 const assert = require('node:assert/strict');
+const {execFileSync}=require('node:child_process');
 const { chromium, webkit } = require('playwright');
 const base = process.env.CUDY_BROWSER_TEST_URL || 'http://127.0.0.1:18247';
 
@@ -437,8 +438,11 @@ async function checkBrowser(engine, label, options = {}) {
       const snapshot = await response.json();
       snapshot.mem_total = 0;
       snapshot.mem_used = 0;
+      snapshot.mem_pct = null;
+      snapshot.telemetry = {...snapshot.telemetry,memory:'unavailable',disk:'unavailable'};
       snapshot.disk_total = 0;
       snapshot.disk_used = 0;
+      snapshot.disk_pct = null;
       await route.fulfill({ response, body: JSON.stringify(snapshot) });
     });
     await page.evaluate(() => poll());
@@ -458,8 +462,11 @@ async function checkBrowser(engine, label, options = {}) {
       const snapshot = await response.json();
       snapshot.mem_total = 512;
       snapshot.mem_used = 256;
+      snapshot.mem_pct = 50;
+      snapshot.telemetry = {...snapshot.telemetry,memory:'ok',disk:'ok'};
       snapshot.disk_total = 1024;
       snapshot.disk_used = 512;
+      snapshot.disk_pct = 50;
       await route.fulfill({ response, body: JSON.stringify(snapshot) });
     });
     await page.evaluate(() => poll());
@@ -541,7 +548,7 @@ async function checkBrowser(engine, label, options = {}) {
     // up to date when GitHub shows 1.2.11 and API claims unavailable.
     await page.route('**/api/update/check', route => route.fulfill({
       status: 200, contentType: 'application/json',
-      body: JSON.stringify({ latest: '1.2.11', current: '1.2.10', available: false })
+      body: JSON.stringify({ latest: '1.2.11', current: '1.2.10', running:'1.2.10', available: false, restart_required:false, verified:true })
     }));
     await page.evaluate(() => document.querySelector('nav button[data-page="updates"]').click());
     await page.locator('#checkupdate').click();
@@ -550,11 +557,17 @@ async function checkBrowser(engine, label, options = {}) {
     assert.equal(await page.locator('#applyupdate').isDisabled(), true,
       label + ' contradictory updater metadata must never enable installation');
     assert.match(await page.locator('#updatestatus').textContent(), /1\.2\.10.*1\.2\.11/u);
+    await page.route('**/api/status', async route => {
+      const response=await route.fetch();
+      const snapshot=await response.json();
+      snapshot.version='1.2.10';
+      await route.fulfill({response,body:JSON.stringify(snapshot)});
+    });
     await page.route('**/api/update/check', route => route.fulfill({
       status: 200, contentType: 'application/json',
       body: JSON.stringify({
         latest: '1.2.11', current: '1.2.11', running: '1.2.10',
-        available: false, restart_required: true
+        available: false, restart_required: true, verified:true
       })
     }));
     await page.locator('#checkupdate').click();
@@ -564,16 +577,23 @@ async function checkBrowser(engine, label, options = {}) {
       label + ' native package mismatch must prevent another upgrade');
     assert.match(await page.locator('#updatestatus').textContent(), /установлен 1\.2\.11.*запущен 1\.2\.10/u);
     await page.unroute('**/api/update/check');
+    await page.unroute('**/api/status');
 
     // Keep the synthetic test status stable even if the dashboard polls while
     // WebKit is processing the mocked update check. Do not relax OTA safeguards.
+    let simulatedRunningVersion = '1.2.12';
+    let omitUpdateCapability = false;
     await page.route('**/api/status', async route => {
       const response = await route.fetch();
       const data = await response.json();
-      data.version = '1.2.12';
+      data.version = simulatedRunningVersion; data.update_mode='entware'; // synthetic signed standalone fixture
+      data.auth_enabled = true; // synthetic authorized OTA fixture, not a real credential
+      data.access_mode = 'authenticated'; data.local_controls_available=false; data.local_nonce_required=false;
+      if (omitUpdateCapability) delete data.update_actions_enabled;
+      else data.update_actions_enabled = true;
       await route.fulfill({ response, body: JSON.stringify(data) });
     });
-    await page.evaluate(() => { document.querySelector('#sidebarversion').textContent = '1.2.12'; });
+    await page.evaluate(() => { sessionStorage.setItem('cm-access-key','synthetic-test-key'); document.querySelector('#sidebarversion').textContent = '1.2.12'; });
 
     // The sidebar can be stale after a daemon restart. A fresh /api/status
     // version takes precedence over that cached display value.
@@ -581,7 +601,7 @@ async function checkBrowser(engine, label, options = {}) {
       status: 200, contentType: 'application/json',
       body: JSON.stringify({
         latest:'1.2.13',current:'1.2.11',running:'1.2.11',
-        available:true,restart_required:false
+        available:true,restart_required:false,verified:true
       })
     }));
     await page.evaluate(() => { document.querySelector('#sidebarversion').textContent='1.2.11'; });
@@ -600,7 +620,7 @@ async function checkBrowser(engine, label, options = {}) {
       status: 200, contentType: 'application/json',
       body: JSON.stringify({
         latest: '1.2.13', current: '1.2.12', running: '1.2.12',
-        available: true, restart_required: false
+        available: true, restart_required: false, verified:true
       })
     }));
     await page.locator('#checkupdate').click();
@@ -615,37 +635,56 @@ async function checkBrowser(engine, label, options = {}) {
       throw new Error(label + ' synthetic OTA check blocked: ' +
         JSON.stringify(diagnostic) + '; ' + error.message);
     }
-    await page.route('**/api/update/apply', route => route.fulfill({
-      status: 202, contentType: 'application/json',
-      body: JSON.stringify({status:'started'})
-    }));
-    await page.route('**/api/status', route => route.fulfill({
-      status: 200, contentType: 'application/json',
-      body: JSON.stringify({version:'1.2.13'})
-    }));
+    // A malformed status missing the explicit capability must revoke a
+    // previously verified target even if the updater metadata is correct.
+    omitUpdateCapability = true;
+    await page.waitForFunction(() => !pollBusy);
+    await page.evaluate(() => poll());
+    await page.waitForFunction(() => document.querySelector('#applyupdate').disabled &&
+      verifiedUpdateTarget === null);
+    assert.equal(await page.locator('#applyupdate').isDisabled(), true,
+      label + ' missing capability must revoke a previously permitted update');
+    omitUpdateCapability = false;
+    // Recheck, rather than silently restoring a privileged button after a poll.
+    await page.waitForFunction(() => !pollBusy);
+    await page.locator('#checkupdate').click();
+    await page.waitForFunction(() => !document.querySelector('#applyupdate').disabled);
+    let acceptedApply = 0;
+    await page.route('**/api/update/apply?version=*', async route => {
+      acceptedApply++;assert.equal(new URL(route.request().url()).search,'?version=1.2.13');
+      // Only a simulated accepted apply can change the running version. Keep
+      // the complete authorized telemetry fixture before and after the change,
+      // including update capability; polling cannot see a premature target.
+      assert.equal(simulatedRunningVersion, '1.2.12');
+      simulatedRunningVersion = '1.2.13';
+      await route.fulfill({status:202, contentType:'application/json',
+        body:JSON.stringify({status:'started'})});
+    });
+    assert.equal(simulatedRunningVersion, '1.2.12');
     await page.locator('#applyupdate').click();
     await page.waitForFunction(() => document.querySelector('#updatestatus')
       .textContent.includes('Обновление подтверждено: запущена версия 1.2.13'), null,
       {timeout: 12000});
+    assert.equal(acceptedApply, 1, label + ' exactly one simulated OTA apply');
     assert.equal(await page.locator('#applyupdate').isDisabled(),true,
       label+' update must not be re-enabled without rechecking metadata');
     await page.unroute('**/api/status');
-    await page.unroute('**/api/update/apply');
+    await page.unroute('**/api/update/apply?version=*');
     await page.unroute('**/api/update/check');
 
-    // Simulate privacy-focused browsers which omit Origin on same-origin POSTs.
-    await page.route('**/api/auth/enable', route => {
-      const headers = { ...route.request().headers() };
-      delete headers.origin;
-      return route.continue({ headers });
-    });
+    // No browser can provision credentials anonymously. Local debug CLI is
+    // invoked only against the dedicated CI auth-file fixture configured above.
     await page.evaluate(() => document.querySelector('nav button[data-page="settings"]').click());
     await page.locator('#authenable').click();
-    await page.waitForFunction(() => document.querySelector('#authstate').textContent === 'Включена');
-    const key = await page.evaluate(() => sessionStorage.getItem('cm-access-key'));
-    assert.match(key, /^[0-9a-f]{64}$/, label + ' key is 256 bits');
-    assert.equal((await context.request.get(base + '/api/status')).status(), 401,
-      label + ' blocks unauthenticated telemetry');
+    assert.match(await page.locator('#authmessage').textContent(), /--enable-auth/u);
+    const denied=await page.evaluate(async()=> (await fetch('/api/auth/enable',{method:'POST',headers:{'X-Monitor-Action':'auth-enable'}})).status);
+    assert.equal(denied,403,label+' anonymous provisioning denied');
+    assert.ok(process.env.CUDY_MONITOR_AUTH_FILE, 'isolated auth fixture required');
+    const key=execFileSync('cudy-monitor/target/debug/cudy-monitor-pro',['--enable-auth'],{encoding:'utf8'}).trim();
+    assert.match(key,/^[0-9a-f]{64}$/,label+' key is 256 bits');
+    await page.evaluate(async key=>{sessionStorage.setItem('cm-access-key',key);await refreshAuth();},key);
+    await page.waitForFunction(()=>document.querySelector('#authstate').textContent==='Включена');
+    assert.equal((await context.request.get(base+'/api/status')).status(),401,label+' blocks unauthenticated telemetry');
 
     // Authenticated wrapper sends token, and should work on both browser engines.
     const ok = await page.evaluate(async () => (await fetch('/api/status')).status);
@@ -672,20 +711,19 @@ async function checkBrowser(engine, label, options = {}) {
       !document.body.classList.contains('telemetry-stale'));
 
     // Browser-side update action must pass same-origin checks even without Origin.
-    await page.route('**/api/update/apply', route => {
+    await page.route('**/api/update/apply?version=*', route => {
       const headers = { ...route.request().headers() };
       delete headers.origin;
       return route.continue({ headers });
     });
     const apply = await page.evaluate(async () => {
-      const r = await fetch('/api/update/apply', {
+      const r = await fetch('/api/update/apply?version=1.3.1', {
         method: 'POST', headers: { 'X-Monitor-Action': 'apply' }
       });
       return { status: r.status, data: await r.json() };
     });
-    // No updater is installed on the isolated CI test host, so valid requests
-    // are rejected for that reason rather than a false Origin mismatch.
-    assert.equal(apply.status, 503, label + ' browser update reached updater guard');
+    // Native APK / no signed standalone updater on isolated CI must remain blocked.
+    assert.equal(apply.status, 403, label + ' unsigned or native web updater remains blocked');
     assert.notEqual(apply.data.error, 'origin mismatch');
 
     await page.route('**/api/auth/disable', route => {

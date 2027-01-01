@@ -6,4 +6,4 @@ Read `docs/UI-TOOLKIT-RU.md` and compare against the approved dashboard referenc
 - This is an embedded Rust + vanilla HTML/CSS/JS app; do not add React, npm runtime, Tailwind, remote UI registries, or CDN assets for appearance alone.
 - Preserve LAN-only design, user consent for actions, and separate OpenWrt/Entware packaging.
 - Verify any changes with browser compatibility CI and Rust/public-content checks; do not publish new assets over immutable releases.
-- Never write project files/caches on the PC outside `D:\AI` or `U:\AI work`.
+- Keep project files and caches inside the operator-approved workspace; do not write to arbitrary or private local paths.

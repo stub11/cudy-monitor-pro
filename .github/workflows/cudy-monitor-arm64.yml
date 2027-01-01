@@ -97,7 +97,7 @@ jobs:
           test "$(curl --silent -o /dev/null -w '%{http_code}' http://127.0.0.1:18237/api/update/check)" = 503
           test "$(curl --silent -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18237/api/update/apply)" = 403
           test "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H "X-Monitor-Action: apply" -H "Origin: http://evil.example" http://127.0.0.1:18237/api/update/apply)" = 403
-          test "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H "X-Monitor-Action: apply" -H "Origin: http://127.0.0.1:18237" http://127.0.0.1:18237/api/update/apply)" = 503
+          test "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H "X-Monitor-Action: apply" -H "Origin: http://127.0.0.1:18237" http://127.0.0.1:18237/api/update/apply)" = 403
           curl -fsS http://127.0.0.1:18237/api/status | python3 -c 'import sys,json;assert json.load(sys.stdin)["service_actions_enabled"] is False'
           # Administrative service actions remain disabled by default, even with a valid Origin.
           test "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: restart' -H 'Origin: http://127.0.0.1:18237' http://127.0.0.1:18237/api/service/d2k/restart)" = 403
@@ -107,9 +107,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          AUTHDIR=$(mktemp -d)
+          export CUDY_MONITOR_AUTH_FILE="$AUTHDIR/access-token"
+          export CUDY_MONITOR_SERVICE_ACTIONS=1
+          export CUDY_MONITOR_NATIVE_APK=1
+          export CUDY_MONITOR_SERVICE_DIR="$AUTHDIR/init"
+          mkdir "$CUDY_MONITOR_SERVICE_DIR"
+          KEY=$(target/debug/cudy-monitor-pro --enable-auth)
           CUDY_MONITOR_BIND=127.0.0.1:18239 target/debug/cudy-monitor-pro &
           pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          trap 'kill "$pid" 2>/dev/null || true; rm -f "$CUDY_MONITOR_AUTH_FILE" "$CUDY_MONITOR_AUTH_FILE.enabled"; rmdir "$CUDY_MONITOR_SERVICE_DIR" "$AUTHDIR"' EXIT
+          curl(){ command curl -H "X-Monitor-Token: $KEY" "$@"; }
           for _ in {1..30}; do
             if curl --silent --fail http://127.0.0.1:18239/health >/dev/null; then break; fi
             sleep 0.2
@@ -153,34 +161,10 @@ jobs:
           done
           curl -fsS http://127.0.0.1:18244/api/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["update_mode"]=="native_apk" and x["service_actions_enabled"] is False'
           test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18244/api/update/check')" = 503
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: apply' -H 'Origin: http://127.0.0.1:18244' 'http://127.0.0.1:18244/api/update/apply')" = 503
-      - name: Optional authorization access-key lifecycle (default OFF)
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: apply' -H 'Origin: http://127.0.0.1:18244' 'http://127.0.0.1:18244/api/update/apply')" = 403
+      - name: Authorization fail-closed and read-only lifecycle
         shell: bash
-        run: |
-          set -euo pipefail
-          KEYFILE="$(mktemp -u /tmp/cm-auth-test.XXXXXX)"
-          CUDY_MONITOR_AUTH_FILE="$KEYFILE" CUDY_MONITOR_BIND=127.0.0.1:18245 target/debug/cudy-monitor-pro &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; rm -f "$KEYFILE"' EXIT
-          for _ in {1..30}; do curl -fsS http://127.0.0.1:18245/health >/dev/null && break || sleep 0.2; done
-          URL=http://127.0.0.1:18245
-          curl -fsS "$URL/api/auth/status" | python3 -c 'import json,sys;assert json.load(sys.stdin)["enabled"] is False'
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: auth-enable' -H 'Origin: http://evil.invalid' "$URL/api/auth/enable")" = 403
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: auth-enable' "$URL/api/auth/enable")" = 403
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: auth-enable' -H 'X-Monitor-Page-Origin: http://evil.invalid' "$URL/api/auth/enable")" = 403
-          test ! -e "$KEYFILE"
-          curl -fsS -X POST -H 'X-Monitor-Action: auth-enable' -H "X-Monitor-Page-Origin: $URL" "$URL/api/auth/enable" > /tmp/cm-auth-response.json
-          KEY="$(python3 -c 'import json;print(json.load(open("/tmp/cm-auth-response.json"))["key"])')"
-          test "$(printf %s "$KEY" | wc -c)" -eq 64
-          test "$(stat -c '%a' "$KEYFILE")" = 600
-          curl -fsS "$URL/api/auth/status" | python3 -c 'import json,sys;assert json.load(sys.stdin)["enabled"] is True'
-          test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/status")" = 401
-          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-Monitor-Token: $KEY" "$URL/api/status")" = 200
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: auth-disable' -H "Origin: $URL" "$URL/api/auth/disable")" = 401
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Monitor-Action: auth-disable' -H "Origin: $URL" -H "X-Monitor-Token: $KEY" "$URL/api/auth/disable")" = 200
-          test ! -e "$KEYFILE"
-          test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/status")" = 200
-          rm -f /tmp/cm-auth-response.json
+        run: bash ../tests/auth-http-regression.sh target/debug/cudy-monitor-pro
       - name: Frontend JavaScript syntax and accessibility smoke
         shell: bash
         run: |

@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 /**
  * Webhook integration for the deterministic responder: scope, refusals,
  * per-topic cooldown for honest "I do not know" replies and the kill switch.
@@ -41,8 +44,8 @@ test('responder scope, refusals, unknown cooldown and kill switch', async () => 
   const token = 'test-only';
   const secret = crypto.createHash('sha256').update(token + '|cudyapp-topic-webhook-v1').digest('hex');
   process.env.CUDY_TELEGRAM_BOT_TOKEN = token;
-  process.env.CUDY_TELEGRAM_CHAT_ID = '-1003834368989';
-  process.env.CUDY_TELEGRAM_TOPIC_ID = '87621';
+  process.env.CUDY_TELEGRAM_CHAT_ID = '-1000000000001';
+  process.env.CUDY_TELEGRAM_TOPIC_ID = '4242';
   process.env.STORAGE_KV_REST_API_URL = 'https://fake-redis.invalid';
   process.env.STORAGE_KV_REST_API_TOKEN = 'test';
   delete process.env.UPSTASH_REDIS_REST_URL;
@@ -58,7 +61,7 @@ test('responder scope, refusals, unknown cooldown and kill switch', async () => 
   };
 
   let id = 100;
-  const request = async ({ text, userId = 31, topic = 87621, chat = -1003834368989 } = {}) => {
+  const request = async ({ text, userId = 31, topic = 4242, chat = -1000000000001 } = {}) => {
     const res = { statusCode: 200, setHeader() {}, end() {} };
     await webhook({
       method: 'POST',
@@ -92,7 +95,7 @@ test('responder scope, refusals, unknown cooldown and kill switch', async () => 
     assert.match(sent[1].payload.text, /не знаю/u);
     await request({ text: 'Есть ли у монитора тёмная тема по расписанию?', userId: 52 });
     assert.equal(sent.length, 2, 'unknown replies are limited per topic');
-    assert.equal(sent[1].payload.message_thread_id, 87621);
+    assert.equal(sent[1].payload.message_thread_id, 4242);
 
     // A documentation answer is still delivered to another user.
     await request({ text: 'Какой порт использует панель?', userId: 61 });

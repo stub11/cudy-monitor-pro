@@ -4,8 +4,26 @@ on:
     paths:
       - 'cudy-monitor/**'
       - 'tests/update-manifest-http.sh'
+      - 'tests/identity-api.py'
+      - 'tests/identity-ui.js'
+      - 'tests/issue-71-version-metadata-unit.js'
+      - 'tests/netis150-ui-check.js'
+      - 'tests/telemetry-api.py'
       - 'scripts/easy-install.sh'
       - 'tests/easy-install-platform-check.sh'
+      - 'tests/home-lan-bind-preservation.sh'
+      - 'tests/entware-bridge-transaction.sh'
+      - 'tests/signed-standalone-repeatable-ota.sh'
+      - 'tests/c4-bootstrap-launcher.sh'
+      - 'tests/c4-signed-feed-transport.sh'
+      - 'tests/c4-signed-ota-owner-race.sh'
+      - 'scripts/prepare-c4-ota-feed.py'
+      - 'tests/test-c4-bootstrap-builder.py'
+      - 'tests/test-signed-fresh-standalone.py'
+      - 'tests/test-signed-fresh-bundle-verifier.py'
+      - 'scripts/prepare-signed-fresh-standalone.py'
+      - 'scripts/prepare-c4-legacy-bootstrap.py'
+      - 'packaging/openwrt/**'
       - 'tests/entware-rollback-health.sh'
       - 'tests/entware-manual-rollback.sh'
       - 'tests/entware-atomic-install.sh'
@@ -23,6 +41,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Rust unit tests
         run: cargo test --all-targets
+      - name: Identity API and compatibility rendering fixtures
+        run: |
+          cargo build
+          python3 ../tests/identity-api.py target/debug/cudy-monitor-pro
+          node ../tests/identity-ui.js
+          node ../tests/issue-71-version-metadata-unit.js
+          node ../tests/netis150-ui-check.js web/index.html
+          python3 ../tests/telemetry-api.py target/debug/cudy-monitor-pro
       - name: Sampler state-lock performance regression
         run: |
           python3 - <<'PY'
@@ -31,12 +57,12 @@ jobs:
           sampler=source.split('fn sample(state:&Arc<Mutex<State>>){',1)[1].split('\nfn history_json(',1)[0]
           acquired=sampler.index('let mut s=state.lock()')
           before, locked=sampler[:acquired],sampler[acquired:]
-          for operation in ('mem();','temps().','default_wan();'):
+          for operation in ('cpu_from(&telemetry_read(', 'core_ticks();', 'pid_ticks();', 'nets();', 'mem_detail();', 'own_ticks();', 'own_rss();', 'own_binary();', 'Some(disk())','temps().', 'default_wan();'):
               assert operation in before, f"{operation} missing from pre-lock sample"
               assert operation not in locked, f"{operation} runs while holding state mutex"
-          assert before.count('mem();') == 1, 'duplicate memory reads in sampling pass'
+          assert before.count('mem_detail();') == 1, 'duplicate memory reads in sampling pass'
           assert 'history_temp' in locked and 'route_wan.as_deref()' in locked
-          print('PASS: WAN routes, RAM and temperature sampled without long-held state mutex')
+          print('PASS: CPU, process ticks, network, WAN routes, RAM and temperature sampled without long-held state mutex')
           PY
       - name: Shell syntax checks
         run: |
@@ -55,6 +81,25 @@ jobs:
         run: |
           sh -n ../scripts/easy-install.sh
           sh ../tests/easy-install-platform-check.sh
+      - name: Firmware-designated Home LAN and bind preservation
+        run: |
+          sh -n scripts/detect-lan.sh
+          sh tests/test-detect-lan.sh
+          sh ../tests/home-lan-bind-preservation.sh
+      - name: Offline signed standalone migration and repeatable update fixtures
+        run: |
+          sh -n scripts/legacy-entware-bridge.sh
+          sh -n scripts/bootstrap-c4-standalone.sh
+          sh -n scripts/signed-standalone-ota.sh
+          sh ../tests/c4-bootstrap-launcher.sh
+          sh ../tests/entware-bridge-transaction.sh
+          sh ../tests/signed-standalone-repeatable-ota.sh
+          sh ../tests/c4-signed-feed-transport.sh
+          sh ../tests/c4-signed-ota-owner-race.sh
+          python3 ../tests/test-c4-bootstrap-builder.py
+          sh -n scripts/signed-fresh-standalone.sh
+          python3 ../tests/test-signed-fresh-standalone.py
+          python3 ../tests/test-signed-fresh-bundle-verifier.py
       - name: Offline release metadata HTTP regression
         run: |
           sh ../tests/update-manifest-http.sh
@@ -82,7 +127,7 @@ jobs:
           ui = Path("web/index.html").read_text()
           assert "AURORA DASHBOARD v2" in ui
           assert "servicebadges" in ui
-          assert "renderServiceState(d.services||[],d.service_actions_enabled===true,{table:false})" in ui
+          assert "renderServiceState(d.services||[],d.service_actions_enabled===true,{table:typeof d.services_scan_status==='string',scanStatus:d.services_scan_status,manager:d.services_manager})" in ui
           assert "if(serviceRowsSignature!==tableSignature)" in ui
           assert "statusChips.replaceChildren(...normalized.map(" in ui
           assert 'id="servicerows"' in ui

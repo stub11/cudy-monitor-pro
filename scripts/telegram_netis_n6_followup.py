@@ -8,11 +8,8 @@ import re
 import sys
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-from telegram_release_publisher import github_request, PublisherError
+from telegram_release_publisher import github_request, PublisherError, require_topic, confirmed_topic_message
 
-CHAT_ID = "-1003834368989"
-TOPIC_ID = 87621
-APK_MESSAGE_ID = 96253
 ATTEMPT = "telegram-netis-n6-qa-attempted-2026-11-18"
 SENT = "telegram-netis-n6-qa-sent-2026-11-18"
 MESSAGE = (
@@ -40,11 +37,20 @@ MESSAGE = (
 )
 
 
+def require_reply_message() -> int:
+    value=os.environ.get("CUDY_NETIS_N6_APK_MESSAGE_ID", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,14}",value) or int(value)>2**53-1:
+        raise PublisherError("Explicit private source message ID required")
+    return int(value)
+
+
 def send(bot_token: str) -> int:
+    chat_id, topic_id = require_topic()
+    reply_message_id = require_reply_message()
     payload = {
-        "chat_id": CHAT_ID,
-        "message_thread_id": TOPIC_ID,
-        "reply_parameters": {"message_id": APK_MESSAGE_ID, "allow_sending_without_reply": False},
+        "chat_id": chat_id,
+        "message_thread_id": topic_id,
+        "reply_parameters": {"message_id": reply_message_id, "allow_sending_without_reply": False},
         "text": MESSAGE,
         "parse_mode": "HTML",
         "disable_notification": True,
@@ -66,14 +72,7 @@ def send(bot_token: str) -> int:
         raise PublisherError(f"Telegram request failed HTTP {exc.code}; no blind retry") from None
     except (URLError, TimeoutError, ValueError, UnicodeError):
         raise PublisherError("Telegram delivery uncertain; inspect topic before retry") from None
-    message = data.get("result", {}) if isinstance(data, dict) else {}
-    if data.get("ok") is not True or not isinstance(message.get("message_id"), int):
-        raise PublisherError("Telegram did not confirm the QA question")
-    if message.get("message_thread_id") not in (None, TOPIC_ID):
-        raise PublisherError("Telegram confirmation is from wrong topic")
-    if message.get("reply_to_message", {}).get("message_id") not in (None, APK_MESSAGE_ID):
-        raise PublisherError("Reply confirmation references unexpected message")
-    return message["message_id"]
+    return confirmed_topic_message(data, chat_id, topic_id, reply_message_id)
 
 
 def main() -> int:
@@ -81,8 +80,10 @@ def main() -> int:
     token = os.environ.get("CUDY_TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("CUDY_TELEGRAM_CHAT_ID", "").strip()
     topic = os.environ.get("CUDY_TELEGRAM_TOPIC_ID", "").strip()
-    if not gh or not token or chat not in (CHAT_ID, "@zapret2keenetic") or topic != str(TOPIC_ID):
-        raise PublisherError("Missing or incorrect monitor forum configuration")
+    if not gh or not token:
+        raise PublisherError("Missing Telegram or GitHub credential configuration")
+    require_topic(chat, topic)
+    require_reply_message()
     if github_request(f"git/ref/tags/{SENT}", gh):
         print("Netis N6 follow-up already sent; no duplicate")
         return 0
@@ -98,7 +99,7 @@ def main() -> int:
     mid = send(token)
     github_request("git/refs", gh, method="POST",
                    payload={"ref": "refs/tags/" + SENT, "sha": sha})
-    print(f"Netis N6 tester QA request sent: message_id={mid}; reply_to={APK_MESSAGE_ID}")
+    print("Netis N6 tester QA request delivery confirmed")
     return 0
 
 

@@ -33,6 +33,40 @@ class PublisherError(RuntimeError):
     pass
 
 
+def require_topic(chat=None, topic=None) -> tuple[str, int]:
+    """Only a privately configured numeric supergroup and topic; no fallback."""
+    expected_chat = os.environ.get("CUDY_TELEGRAM_CHAT_ID", "").strip()
+    expected_topic = os.environ.get("CUDY_TELEGRAM_TOPIC_ID", "").strip()
+    # Legacy aliases can remain configured for the JS runtime. A conflict
+    # must block every Python sender too; primary private configuration is
+    # still required, and no alias is used as a fallback.
+    legacy_chat = os.environ.get("CHAT_ID", "").strip()
+    legacy_topic = os.environ.get("TOPIC_ID", "").strip()
+    if ((legacy_chat and legacy_chat != expected_chat)
+        or (legacy_topic and legacy_topic != expected_topic)
+        or not re.fullmatch(r"-100[0-9]{7,15}", expected_chat)
+        or abs(int(expected_chat)) > (2**53-1)
+        or not re.fullmatch(r"[1-9][0-9]{0,14}", expected_topic)
+        or int(expected_topic) > (2**53-1)
+        or (chat is not None and str(chat) != expected_chat)
+        or (topic is not None and str(topic) != expected_topic)):
+        raise PublisherError("Exact private numeric Telegram forum configuration required")
+    return expected_chat, int(expected_topic)
+
+
+def confirmed_topic_message(response, chat: str, topic: int, reply_to=None) -> int:
+    """Never record delivered unless Telegram confirms exact private route."""
+    result=response.get("result") if isinstance(response,dict) and response.get("ok") is True else None
+    if not isinstance(result,dict):raise PublisherError("Telegram delivery unconfirmed; inspect intended topic before retry")
+    m=result.get("message_id");thread=result.get("message_thread_id");recipient=result.get("chat")
+    if (type(m) is not int or m<=0 or type(thread) is not int or thread!=topic or not isinstance(recipient,dict)
+        or str(recipient.get("id",""))!=chat):
+        raise PublisherError("Telegram route confirmation missing or mismatched; delivery uncertain")
+    if reply_to is not None and (not isinstance(result.get("reply_to_message"),dict) or result["reply_to_message"].get("message_id")!=reply_to):
+        raise PublisherError("Telegram reply confirmation missing or mismatched; delivery uncertain")
+    return m
+
+
 def version_from_source() -> str:
     value = tomllib.loads((ROOT / "cudy-monitor/Cargo.toml").read_text(encoding="utf-8"))
     version = value["package"]["version"]
@@ -238,6 +272,7 @@ def telegram_keyboard(version: str, apk_ready: bool = True) -> dict:
 
 def telegram_send(bot_token: str, chat_id: str, topic_id: int, body: str,
                   *, version: str, apk_ready: bool = True) -> None:
+    chat_id, topic_id = require_topic(chat_id, topic_id)
     payload = {
         "chat_id": chat_id,
         "message_thread_id": topic_id,
@@ -269,8 +304,7 @@ def telegram_send(bot_token: str, chat_id: str, topic_id: int, body: str,
         raise PublisherError(f"Telegram rejected announcement (HTTP {ex.code}); check bot, chat and topic access") from None
     except (URLError, TimeoutError):
         raise PublisherError("Telegram connection failed; inspect topic before retrying") from None
-    if value.get("ok") is not True or not value.get("result", {}).get("message_id"):
-        raise PublisherError("Telegram did not confirm the message")
+    confirmed_topic_message(value, chat_id, topic_id)
 
 
 def main() -> int:
@@ -290,8 +324,7 @@ def main() -> int:
             "Telegram auto-publishing not configured. Missing GitHub Actions secrets: "
             + ", ".join(missing)
         )
-    if not topic.isdecimal() or int(topic) <= 0:
-        raise PublisherError("Invalid Telegram topic ID")
+    chat, topic_number = require_topic(chat, topic)
     version = version_from_source()
     marker = f"telegram-announced-v{version}"
     if github_request(f"git/ref/tags/{quote(marker)}", gh_token) is not None:
@@ -331,7 +364,7 @@ def main() -> int:
         "git/refs", gh_token, method="POST",
         payload={"ref": f"refs/tags/{attempt}", "sha": sha},
     )
-    telegram_send(bot, chat, int(topic), body, version=version, **({} if apk_ready else {"apk_ready": False}))
+    telegram_send(bot, chat, topic_number, body, version=version, **({} if apk_ready else {"apk_ready": False}))
     github_request(
         "git/refs", gh_token, method="POST",
         payload={"ref": f"refs/tags/{marker}", "sha": sha},

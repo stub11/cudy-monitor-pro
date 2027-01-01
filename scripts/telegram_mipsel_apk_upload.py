@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zipfile import ZipFile, BadZipFile
 
-from telegram_release_publisher import github_request, PublisherError
+from telegram_release_publisher import github_request, PublisherError, require_topic, confirmed_topic_message
 
 REPO = "stub11/cudy-monitor-pro"
 RUN_ID = 44068567009
@@ -24,8 +24,6 @@ ARTIFACT_ID = 14321981206
 ARTIFACT = "cudy-openwrt-mipsel-24kc-mt7621-qa-1.2.26-not-released"
 SOURCE_SHA = "3c777f19143e1891c67b63e82392a396535caa1c"
 APK = "cudy-monitor-pro-1.2.26-r1.apk"
-GROUP = "-1003834368989"
-TOPIC = 87621
 ATTEMPT = "telegram-mipsel-apk-attempted-1-2-26-mt7621"
 ANNOUNCED = "telegram-mipsel-apk-sent-1-2-26-mt7621"
 MAX_ZIP = 8_000_000
@@ -156,10 +154,11 @@ def download_archive(token: str) -> bytes:
 
 
 def send_document(bot: str, apk: bytes, digest: str) -> int:
+    chat_id, topic_id = require_topic()
     boundary = "CudyMonitorMipselDocumentBoundary"
     fields = {
-        "chat_id": GROUP,
-        "message_thread_id": str(TOPIC),
+        "chat_id": chat_id,
+        "message_thread_id": str(topic_id),
         "caption": CAPTION + "\n\nSHA-256 APK: <code>" + digest + "</code>",
         "parse_mode": "HTML",
         "disable_notification": "true",
@@ -190,12 +189,7 @@ def send_document(bot: str, apk: bytes, digest: str) -> int:
         raise PublisherError(f"Telegram file upload rejected (HTTP {e.code})") from None
     except (URLError, TimeoutError, ValueError, UnicodeError):
         raise PublisherError("Telegram file delivery uncertain; inspect topic before retry") from None
-    message = result.get("result", {}) if isinstance(result, dict) else {}
-    if result.get("ok") is not True or not isinstance(message.get("message_id"), int):
-        raise PublisherError("Telegram did not confirm MIPSEL document")
-    if message.get("message_thread_id") not in (None, TOPIC):
-        raise PublisherError("Telegram document landed in unexpected topic; inspect immediately")
-    return message["message_id"]
+    return confirmed_topic_message(result, chat_id, topic_id)
 
 
 def main() -> int:
@@ -203,8 +197,9 @@ def main() -> int:
     bot = os.environ.get("CUDY_TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("CUDY_TELEGRAM_CHAT_ID", "").strip()
     topic = os.environ.get("CUDY_TELEGRAM_TOPIC_ID", "").strip()
-    if not token or not bot or chat not in (GROUP, "@zapret2keenetic") or topic != str(TOPIC):
-        raise PublisherError("Telegram bot or exact topic not configured")
+    if not token or not bot:
+        raise PublisherError("Missing Telegram or GitHub credential configuration")
+    require_topic(chat, topic)
     if github_request(f"git/ref/tags/{ANNOUNCED}", token):
         print("MIPSEL test APK already sent; no duplicate")
         return 0
@@ -228,7 +223,7 @@ def main() -> int:
     message_id = send_document(bot, apk, digest)
     github_request("git/refs", token, method="POST",
                    payload={"ref": f"refs/tags/{ANNOUNCED}", "sha": sha})
-    print(f"Published vetted MIPSEL APK as Telegram document ID {message_id}; SHA256 {digest}")
+    print("Published vetted MIPSEL APK; delivery confirmed")
     return 0
 
 

@@ -16,11 +16,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from telegram_release_publisher import github_request, PublisherError
+from telegram_release_publisher import github_request, PublisherError, require_topic, confirmed_topic_message
 
 REPOSITORY = "stub11/cudy-monitor-pro"
-GROUP_ID = "-1003834368989"
-TOPIC_ID = 87621
 CANDIDATE_WORKFLOW = "openwrt-candidate-126.yml"
 CANDIDATE_NAME = "cudy-openwrt-candidate-1.2.26-arm64-not-released"
 MIPSEL_WORKFLOW = "openwrt-mipsel-mt7621-qa.yml"
@@ -169,6 +167,7 @@ def prerelease_message(release: dict) -> tuple[str, dict]:
 
 
 def telegram_send(token: str, chat: str, topic: int, body: str, keyboard: dict) -> int:
+    chat, topic = require_topic(chat, topic)
     payload = {
         "chat_id": chat, "message_thread_id": topic,
         "text": body, "parse_mode": "HTML",
@@ -195,15 +194,11 @@ def telegram_send(token: str, chat: str, topic: int, body: str, keyboard: dict) 
         raise PublisherError(f"Telegram rejected test notice (HTTP {exc.code})") from None
     except (URLError, TimeoutError):
         raise PublisherError("Telegram transport uncertain; inspect topic before retry") from None
-    msg = reply.get("result")
-    if reply.get("ok") is not True or not isinstance(msg, dict) or not isinstance(msg.get("message_id"), int):
-        raise PublisherError("Telegram did not confirm test notice; inspect topic")
-    if msg.get("message_thread_id") not in (None, topic):
-        raise PublisherError("Telegram responded with different forum topic; inspect group")
-    return msg["message_id"]
+    return confirmed_topic_message(reply, chat, topic)
 
 
 def mark_once(key: str, github_token: str, telegram_token: str, body: str, keyboard: dict) -> bool:
+    chat_id, topic_id = require_topic()
     if not re.fullmatch(r"[a-z0-9-]{10,110}", key):
         raise PublisherError("Invalid idempotency key")
     sent = f"telegram-testing-announced-{key}"
@@ -220,10 +215,10 @@ def mark_once(key: str, github_token: str, telegram_token: str, body: str, keybo
         raise PublisherError("Cannot reserve testing announcement")
     github_request("git/refs", github_token, method="POST",
                    payload={"ref": f"refs/tags/{attempt}", "sha": sha})
-    mid = telegram_send(telegram_token, GROUP_ID, TOPIC_ID, body, keyboard)
+    mid = telegram_send(telegram_token, chat_id, topic_id, body, keyboard)
     github_request("git/refs", github_token, method="POST",
                    payload={"ref": f"refs/tags/{sent}", "sha": sha})
-    print(f"Published testing notice {key}, Telegram message ID {mid}")
+    print(f"Published testing notice {key}; route confirmed")
     return True
 
 
@@ -232,8 +227,9 @@ def main() -> int:
     bot = os.environ.get("CUDY_TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("CUDY_TELEGRAM_CHAT_ID", "").strip()
     thread = os.environ.get("CUDY_TELEGRAM_TOPIC_ID", "").strip()
-    if not gh or not bot or chat not in (GROUP_ID, "@zapret2keenetic") or thread != str(TOPIC_ID):
-        raise PublisherError("Missing or mismatched Telegram monitor topic configuration")
+    if not gh or not bot:
+        raise PublisherError("Missing Telegram or GitHub credential configuration")
+    require_topic(chat, thread)
     candidate_runs = github_request(
         f"actions/workflows/{CANDIDATE_WORKFLOW}/runs?branch=main&status=success&per_page=5", gh
     ) or {}

@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const crypto=require('node:crypto');
@@ -19,8 +22,8 @@ test('callback selections require existing per-user session and never publish is
  'UPSTASH_REDIS_REST_URL','UPSTASH_REDIS_REST_TOKEN'];
  const previous=Object.fromEntries(names.map(k=>[k,process.env[k]])),oldFetch=global.fetch;
  process.env.CUDY_TELEGRAM_BOT_TOKEN='fixture';
- process.env.CUDY_TELEGRAM_CHAT_ID='-1003834368989';
- process.env.CUDY_TELEGRAM_TOPIC_ID='87621';
+ process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';
+ process.env.CUDY_TELEGRAM_TOPIC_ID='4242';
  process.env.STORAGE_KV_REST_API_URL='https://redis.invalid';
  process.env.STORAGE_KV_REST_API_TOKEN='not-a-real-token';
  delete process.env.UPSTASH_REDIS_REST_URL;delete process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -46,12 +49,12 @@ test('callback selections require existing per-user session and never publish is
    body:{update_id:++updateId,...body}},response);
   assert.equal(response.statusCode,200);
  }
- const callback=(data,thread=87621,uid=8)=>({callback_query:{
+ const callback=(data,thread=4242,uid=8)=>({callback_query:{
   id:'cb'+(++updateId),data,from:{id:uid,is_bot:false},
-  message:{message_id:501,message_thread_id:thread,chat:{id:-1003834368989,type:'supergroup'}}
+  message:{message_id:501,message_thread_id:thread,chat:{id:-1000000000001,type:'supergroup'}}
  }});
- const msg=text=>({message:{message_id:++updateId,text,message_thread_id:87621,
-  from:{id:8,is_bot:false},chat:{id:-1003834368989,type:'supergroup'}}});
+ const msg=text=>({message:{message_id:++updateId,text,message_thread_id:4242,
+  from:{id:8,is_bot:false},chat:{id:-1000000000001,type:'supergroup'}}});
  try{
   await invoke(callback('cd:platform:keenetic')); // inactive session
   assert.equal(seen.filter(v=>v.method==='sendMessage').length,0);
@@ -59,7 +62,7 @@ test('callback selections require existing per-user session and never publish is
   assert.ok(seen.find(v=>v.method==='sendMessage')?.data.reply_markup?.inline_keyboard);
   await invoke(callback('cd:platform:keenetic',87622));
   assert.equal(seen.filter(v=>v.method==='sendMessage').length,1,'other topics excluded');
-  await invoke(callback('cd:platform:keenetic',87621,9));
+  await invoke(callback('cd:platform:keenetic',4242,9));
   assert.equal(seen.filter(v=>v.method==='sendMessage').length,1,'other user has no session');
   await invoke(callback('cd:platform:keenetic'));
   await invoke(callback('cd:symptom:panel'));

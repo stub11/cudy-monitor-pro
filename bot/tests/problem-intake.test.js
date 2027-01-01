@@ -1,4 +1,7 @@
 'use strict';
+// Synthetic route only; never use inherited production environment in tests.
+process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';process.env.CUDY_TELEGRAM_TOPIC_ID='4242';delete process.env.CHAT_ID;delete process.env.TOPIC_ID;
+
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const intake=require('../lib/problem-intake.js');
@@ -36,8 +39,8 @@ test('no unauthorized report or reply outside CM Aurora topic',async()=>{
  const saved=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
  const beforeFetch=global.fetch;
  process.env.CUDY_TELEGRAM_BOT_TOKEN='fixture';
- process.env.CUDY_TELEGRAM_CHAT_ID='-1003834368989';
- process.env.CUDY_TELEGRAM_TOPIC_ID='87621';
+ process.env.CUDY_TELEGRAM_CHAT_ID='-1000000000001';
+ process.env.CUDY_TELEGRAM_TOPIC_ID='4242';
  process.env.STORAGE_KV_REST_API_URL='https://redis.test.invalid';
  process.env.STORAGE_KV_REST_API_TOKEN='not-real';
  delete process.env.CUDY_GITHUB_ISSUE_TOKEN;
@@ -57,11 +60,11 @@ test('no unauthorized report or reply outside CM Aurora topic',async()=>{
    return {ok:true,json:async()=>({ok:true,result:true})};
  };
  let idx=100;
- const run=async(text,thread=87621)=>{
+ const run=async(text,thread=4242)=>{
   const res={statusCode:200,setHeader(){},end(){}};
   await webhook({method:'POST',headers:{'x-telegram-bot-api-secret-token':secret},body:{
     update_id:++idx,message:{message_id:idx,message_thread_id:thread,text,
-      chat:{id:-1003834368989,type:'supergroup'},from:{id:99,is_bot:false}}
+      chat:{id:-1000000000001,type:'supergroup'},from:{id:99,is_bot:false}}
   }},res);
   return res.statusCode;
  };

@@ -1,6 +1,6 @@
 # Перенос проверенных подходов CM Aurora в Cudy Monitor Pro — 1.2.4
 
-Дата: 2026-11-10. Источник: локальный проект CM Aurora, `D:\AI\projects\CM\source`, а также `FEATURE_MATRIX.md` и документы `V0_1_115_CONNECTION_FRESHNESS.md`, `V0_1_119_HOME_METRIC_TRENDS.md`. CM Aurora и Cudy Monitor Pro остаются независимыми проектами; Android/Kotlin-код и конфиденциальные данные в публичный репозиторий не переносились.
+Дата: 2026-11-10. Источник: локальный проект CM Aurora, `<approved workspace>`, а также `FEATURE_MATRIX.md` и документы `V0_1_115_CONNECTION_FRESHNESS.md`, `V0_1_119_HOME_METRIC_TRENDS.md`. CM Aurora и Cudy Monitor Pro остаются независимыми проектами; Android/Kotlin-код и конфиденциальные данные в публичный репозиторий не переносились.
 
 ## Перенесённые принципы
 
