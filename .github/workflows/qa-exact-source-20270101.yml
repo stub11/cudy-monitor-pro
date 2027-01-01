@@ -46,7 +46,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends zstd qemu-user binutils
           sdk=openwrt-sdk-25.12.6-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-          curl --proto '=https' -fL --retry 2 --max-time 300 "https://downloads.openwrt.org/releases/25.12.6/targets/ath79/generic/$sdk" -o "$RUNNER_TEMP/$sdk"
+          # Prior exact job failed in transport (HTTP/2 PROTOCOL_ERROR), before SHA verification.
+          # Same official HTTPS source and pinned SHA, single bounded retry; no mirror/resume.
+          timeout 500 curl --http1.1 --proto '=https' --proto-redir '=https' --fail --location --retry 1 --retry-all-errors --retry-max-time 360 --connect-timeout 15 --max-time 240 --speed-limit 32768 --speed-time 45 --max-filesize 300000000 "https://downloads.openwrt.org/releases/25.12.6/targets/ath79/generic/$sdk" -o "$RUNNER_TEMP/$sdk"
           echo "941c19d4787944e569bc0ca7fb4b6d0f4387ba24d188900bf0ffb6787fee31c6  $RUNNER_TEMP/$sdk" | sha256sum -c -
           mkdir "$RUNNER_TEMP/mips-sdk"
           tar --zstd -xf "$RUNNER_TEMP/$sdk" -C "$RUNNER_TEMP/mips-sdk" --strip-components=1
