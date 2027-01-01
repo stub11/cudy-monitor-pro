@@ -1,4 +1,4 @@
-name: Monitor Pro exact-source MIPSEL build-only QA (no release)
+name: Monitor Pro exact-source native APK QA (temporary signing only; no release)
 on:
   push:
     branches: ['qa/monitor-pro-20270101']
@@ -6,13 +6,291 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: monitor-pro-exact-source-mipsel-qa-20270101
+  group: monitor-pro-exact-source-native-apk-qa-20270101
   cancel-in-progress: true
 jobs:
-  mipsel-cross:
+  arm64-native:
     if: github.repository == 'stub11/cudy-monitor-pro' && github.ref == 'refs/heads/qa/monitor-pro-20270101' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      CARGO_NET_RETRY: '2'
+      CARGO_HTTP_TIMEOUT: '40'
+      CARGO_BUILD_JOBS: '2'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Checkout exact tested candidate (not control commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '5b231127ede5d62169b6fdad1ed2bf19d84e36c6'
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify immutable source and public-content guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '5b231127ede5d62169b6fdad1ed2bf19d84e36c6'
+          test "$(git rev-parse 'HEAD^{tree}')" = '45122c3db8432c79fd80cbb12200231dddb054d6'
+          test -z "$(git status --porcelain)"
+          python3 scripts/public_release_guard.py
+      - name: Obtain official exact Rust compiler and ARM64 musl std
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-unknown-linux-musl
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+          test "$(rustc +1.100.1 --version | awk '{print $2}')" = '1.100.1'
+          test "$(cargo +1.100.1 --version | awk '{print $2}')" = '1.100.1'
+          rustup target list --installed --toolchain 1.100.1 | grep -Fx aarch64-unknown-linux-musl
+      - name: Fail closed if regenerated lock differs from successful Linux QA
+        working-directory: cudy-monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 generate-lockfile
+          echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
+      - name: Build ARM64 musl release validation ELF (no publication)
+        working-directory: cudy-monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(rustc +1.100.1 --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=+crt-static'
+          cargo +1.100.1 build --release --locked --target aarch64-unknown-linux-musl
+          echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
+      - name: Verify architecture and static ELF; hash only, no artifact
+        working-directory: cudy-monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          elf=target/aarch64-unknown-linux-musl/release/cudy-monitor-pro
+          test -f "$elf"
+          file "$elf" | tee /tmp/monitor-qa-elf.txt
+          grep -E 'ELF 64-bit LSB.*(ARM aarch64|ARM64|AArch64)' /tmp/monitor-qa-elf.txt
+          readelf -h "$elf"
+          readelf -h "$elf" | grep -E 'Machine:.*AArch64'
+          program_headers=$(readelf -l "$elf")
+          dynamic_section=$(readelf -d "$elf")
+          if grep -q 'INTERP' <<<"$program_headers"; then echo 'Dynamic interpreter present'; exit 1; fi
+          if grep -q '(NEEDED)' <<<"$dynamic_section"; then echo 'Dynamic dependency present'; exit 1; fi
+          sha256sum "$elf"
+          stat --printf='ARM64 validation ELF bytes=%s\n' "$elf"
+          echo 'Static ARM64 validation ELF verified; not installable/released or hardware-tested.'
+      - name: Obtain official checksum-pinned OpenWrt ARM64 SDK and QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zstd qemu-user binutils
+          sdk=openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          curl --proto '=https' -fL --retry 2 --max-time 300 "https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/$sdk" -o "$RUNNER_TEMP/$sdk"
+          echo "1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e  $RUNNER_TEMP/$sdk" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/arm-sdk"
+          tar --zstd -xf "$RUNNER_TEMP/$sdk" -C "$RUNNER_TEMP/arm-sdk" --strip-components=1
+          mapfile -t gccs < <(find "$RUNNER_TEMP/arm-sdk/staging_dir" -path '*/toolchain-*/bin/aarch64-openwrt-linux-musl-gcc')
+          test "${#gccs[@]}" = 1
+          test -x "${gccs[0]}"
+          test "$("${gccs[0]}" -dumpmachine)" = aarch64-openwrt-linux-musl
+          test "$("${gccs[0]}" -dumpfullversion)" = 14.3.0
+      - name: Native SDK build and isolated signed package QA (no installation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          test "$(id -u)" != 0
+          sdk="$RUNNER_TEMP/arm-sdk"
+          arch='aarch64_cortex-a53'
+          target='aarch64-unknown-linux-musl'
+          binary="$GITHUB_WORKSPACE/cudy-monitor/target/$target/release/cudy-monitor-pro"
+          prior='da93fabe058c8cab5c57af95ae7643399f410bc6ad187dbd74beee1a241b3cd9'
+          actual="$(sha256sum "$binary" | awk '{print $1}')"
+          if test "$actual" = "$prior"; then echo 'Rebuilt ELF matches prior CI SHA256'; else echo "Rebuilt ELF SHA256 differs from prior $prior; full ABI and runtime checks required: $actual"; fi
+          qa="$(mktemp -d "$RUNNER_TEMP/native-apk-qa.XXXXXXXX")"
+          mkdir "$qa/root" "$qa/keys" "$qa/wrong-keys" "$qa/no-keys" "$qa/extracted"
+          trap 'rm -f -- "$qa/sign.private.pem" "$qa/wrong.private.pem"' EXIT
+          test "$(sed -n 's/^version = "\([^"]*\)"$/\1/p' cudy-monitor/Cargo.toml)" = 1.3.0
+          grep -Fx 'PKG_VERSION:=1.3.0' packaging/openwrt/Makefile
+          grep -Fx 'PKG_RELEASE:=1' packaging/openwrt/Makefile
+          for script in packaging/openwrt/files/cudy-monitor-pro.init packaging/openwrt/files/cudy-monitor-lan packaging/openwrt/files/update-native.sh cudy-monitor/scripts/detect-lan.sh; do sh -n "$script"; done
+          python3 tests/test-openwrt-apk-metadata.py
+          mkdir -p "$sdk/package/cudy-monitor-pro/files"
+          cp packaging/openwrt/Makefile "$sdk/package/cudy-monitor-pro/Makefile"
+          cp packaging/openwrt/files/cudy-monitor-pro.init packaging/openwrt/files/cudy-monitor-lan packaging/openwrt/files/update-native.sh "$sdk/package/cudy-monitor-pro/files/"
+          cp cudy-monitor/scripts/detect-lan.sh "$sdk/package/cudy-monitor-pro/files/detect-lan.sh"
+          cp "$binary" "$sdk/package/cudy-monitor-pro/files/cudy-monitor-pro"
+          cmp "$binary" "$sdk/package/cudy-monitor-pro/files/cudy-monitor-pro"
+          cmp packaging/openwrt/Makefile "$sdk/package/cudy-monitor-pro/Makefile"
+          (
+            cd "$sdk"
+            umask 022 # Native SDK generated metadata must retain standard file modes.
+            printf '\nCONFIG_PACKAGE_cudy-monitor-pro=y\n' >> .config
+            make defconfig
+            grep -Fx "CONFIG_TARGET_ARCH_PACKAGES=\"$arch\"" .config
+            grep -Fx 'CONFIG_PACKAGE_cudy-monitor-pro=y' .config
+            make package/cudy-monitor-pro/compile V=s -j2
+          )
+          name=cudy-monitor-pro-1.3.0-r1.apk
+          mapfile -t packages < <(find "$sdk/bin/packages" -type f -name "$name")
+          test "${#packages[@]}" = 1
+          case "${packages[0]}" in "$sdk/bin/packages/$arch/"*/"$name") ;; *) echo 'Wrong package output architecture path'; exit 1;; esac
+          mapfile -t staged < <(find "$sdk/build_dir" -type f -path "*/ipkg-$arch/cudy-monitor-pro/usr/bin/cudy-monitor-pro")
+          test "${#staged[@]}" = 1
+          sdk_binary="${staged[0]}"
+          sha256sum "$sdk_binary"
+          if cmp -s "$binary" "$sdk_binary"; then echo "SDK staging ELF matches exact Rust build"; else echo "SDK official package strip changed ELF bytes; executable segment equivalence and full post-extract QA mandatory"; fi
+          apk="$sdk/staging_dir/host/bin/apk"
+          test -x "$apk"
+          "$apk" --version | tee "$qa/apk-version.txt"
+          grep -E 'apk-tools 3\.0\.5([,[:space:]]|$)' "$qa/apk-version.txt"
+          cp "${packages[0]}" "$qa/unsigned.apk"
+          cp "$qa/unsigned.apk" "$qa/$name"
+          sha256sum "$qa/unsigned.apk"
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$qa/sign.private.pem"
+          openssl pkey -in "$qa/sign.private.pem" -pubout -out "$qa/keys/qa.pub"
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$qa/wrong.private.pem"
+          openssl pkey -in "$qa/wrong.private.pem" -pubout -out "$qa/wrong-keys/wrong.pub"
+          openssl pkey -pubin -in "$qa/keys/qa.pub" -outform DER | sha256sum
+          # Only adbsign accepts unsigned input. Strict verify/extract never do.
+          base=("$apk" --network=no --logfile=no --root "$qa/root")
+          "$apk" --network=no --logfile=no --root "$qa/root" --keys-dir "$qa/no-keys" --allow-untrusted adbsign --reset-signatures --sign-key "$qa/sign.private.pem" "$qa/$name"
+          strict=("${base[@]}" --keys-dir "$qa/keys")
+          timeout 20 "${strict[@]}" verify "$qa/$name"
+          echo 'Native APK embedded signature verification PASS (disposable QA public key only)'
+          if timeout 20 "${base[@]}" --keys-dir "$qa/wrong-keys" verify "$qa/$name"; then echo 'Wrong signer accepted'; exit 1; else rc=$?; test "$rc" = 1; fi
+          if timeout 20 "${base[@]}" --keys-dir "$qa/no-keys" verify "$qa/$name"; then echo 'Untrusted signer accepted'; exit 1; else rc=$?; test "$rc" = 1; fi
+          python3 - "$qa/$name" "$qa/tampered.apk" "$qa/truncated.apk" <<'PY'
+          from pathlib import Path
+          import sys
+          src=bytearray(Path(sys.argv[1]).read_bytes())
+          assert 8192 < len(src) <= 16*1024*1024
+          Path(sys.argv[3]).write_bytes(src[:-4096])
+          src[len(src)//2] ^= 0x80
+          Path(sys.argv[2]).write_bytes(src)
+          PY
+          for bad in "$qa/tampered.apk" "$qa/truncated.apk"; do
+            if timeout 20 "${strict[@]}" verify "$bad"; then echo 'Tampered package accepted'; exit 1; else rc=$?; test "$rc" = 1; fi
+          done
+          echo 'Wrong/absent signer and tampered/truncated package rejection PASS'
+          rm -f -- "$qa/sign.private.pem" "$qa/wrong.private.pem"
+          python3 scripts/inspect-openwrt-apk-metadata.py --apk-tool "$apk" --artifact "$qa/$name" --version 1.3.0-r1 --arch "$arch" > "$qa/metadata.json"
+          cat "$qa/metadata.json"
+          # Native extract only, not apk add or scriptlet execution.
+          timeout 30 "${strict[@]}" extract --destination "$qa/extracted" --no-chown "$qa/$name"
+          python3 - "$qa/metadata.json" "$qa/extracted" "$sdk_binary" <<'PY'
+          from pathlib import Path
+          import hashlib,json,stat,sys
+          metadata=json.loads(Path(sys.argv[1]).read_text())
+          root=Path(sys.argv[2])
+          source={
+            "etc/init.d/cudy-monitor-pro":Path("packaging/openwrt/files/cudy-monitor-pro.init"),
+            "usr/bin/cudy-monitor-lan":Path("packaging/openwrt/files/cudy-monitor-lan"),
+            "usr/bin/cudy-monitor-pro":Path(sys.argv[3]),
+            "usr/share/cudy-monitor-pro/detect-lan.sh":Path("cudy-monitor/scripts/detect-lan.sh"),
+            "usr/share/cudy-monitor-pro/update-native.sh":Path("packaging/openwrt/files/update-native.sh"),
+          }
+          filelist="lib/apk/packages/cudy-monitor-pro.list"
+          expected=set(source)|{filelist}
+          paths=set()
+          for f in root.rglob("*"):
+              assert not f.is_symlink() and (f.is_dir() or f.is_file())
+              if f.is_file(): paths.add(f.relative_to(root).as_posix())
+          assert paths==expected==set(metadata["owned_file_sha256"])
+          for name in sorted(expected):
+              f=root/name
+              assert stat.S_IMODE(f.stat().st_mode)==(0o644 if name==filelist else 0o755)
+              sha=hashlib.sha256(f.read_bytes()).hexdigest()
+              assert sha==metadata["owned_file_sha256"][name], name
+              if name in source: assert f.read_bytes()==source[name].read_bytes(), f"SDK package bytes differ from staged source: {name}"
+              print(f"extracted {name} sha256={sha}")
+          assert (root/filelist).read_text().splitlines()==sorted("/"+p for p in source)
+          assert set(metadata["scriptlet_sha256"])=={"post-install","post-upgrade","pre-deinstall"}
+          assert metadata["install_authorized"] is False
+          print("Six native owned files and modes, four shipped shell files, three hook syntax/guards and metadata hashes PASS")
+          PY
+          python3 - "$binary" "$qa/extracted/usr/bin/cudy-monitor-pro" "$arch" <<'PY'
+          import hashlib,re,subprocess,sys
+          from pathlib import Path
+          arch=sys.argv[3]
+          loaded=[]
+          for path in sys.argv[1:3]:
+              header=subprocess.check_output(["readelf","-hW",path],text=True)
+              ph=subprocess.check_output(["readelf","-lW",path],text=True)
+              dyn=subprocess.check_output(["readelf","-dW",path],text=True)
+              rel=subprocess.check_output(["readelf","-rW",path],text=True)
+              print(header);print(ph);print(dyn);print(rel[:4000])
+              assert "(NEEDED)" not in dyn
+              assert re.search(r"Type:\s+EXEC",header)
+              assert "little endian" in header
+              assert re.search(r"Machine:\s+"+("AArch64" if arch=="aarch64_cortex-a53" else "MIPS"),header)
+              assert ("ELF64" if arch=="aarch64_cortex-a53" else "ELF32") in header
+              if arch=="mipsel_24kc":
+                  assert re.search(r"Flags:.*o32.*mips32r2",header,re.I)
+                  attrs=subprocess.check_output(["readelf","-AW",path],text=True)
+                  print(attrs);assert re.search(r"FP ABI:\s*Soft float",attrs,re.I)
+              entry=int(re.search(r"Entry point address:\s*(0x[0-9a-fA-F]+)",header).group(1),16)
+              segs=[]; stacks=[]; relro=[]; maps=[]
+              data=bytearray(Path(path).read_bytes())
+              # SDK strip may adjust only ELF section-table coordinates; preserve
+              # all mapped bytes and program headers outside those fields.
+              assert data[:4]==b"\x7fELF"
+              fields=((40,48),(58,64)) if data[4]==2 else ((32,36),(46,52))
+              for start,end in fields: data[start:end]=b"\0"*(end-start)
+              for line in ph.splitlines():
+                  p=line.split()
+                  if len(p)<8 or not p[1].startswith("0x"): continue
+                  kind=p[0]
+                  assert kind not in {"INTERP","DYNAMIC"},kind
+                  flags=set("".join(p[6:-1]))
+                  off,va,fs,mem,align=int(p[1],16),int(p[2],16),int(p[4],16),int(p[5],16),int(p[-1],16)
+                  if kind=="LOAD" and mem:
+                      assert not {"W","E"}<=flags and fs<=mem and off+fs<=len(data)
+                      segs.append((va,va+mem,flags,align))
+                      maps.append((off,va,fs,mem,sorted(flags),align,hashlib.sha256(data[off:off+fs]).hexdigest()))
+                  if kind=="GNU_STACK": stacks.append(flags)
+                  if kind=="GNU_RELRO": relro.append((va,mem))
+              assert len(stacks)==1 and "E" not in stacks[0],stacks
+              assert segs and any(lo<=entry<hi and "E" in f for lo,hi,f,a in segs)
+              for page in {4096,max([4096]+[a for lo,hi,f,a in segs])}:
+                  assert page<=65536 and page&(page-1)==0
+                  rounded=[(lo//page*page, (hi+page-1)//page*page, f) for lo,hi,f,a in segs]
+                  for lo,hi,f in rounded:
+                      for lj,hj,g in rounded:
+                          assert not (max(lo,lj)<min(hi,hj) and {"W","E"}<=f|g),f"conflicting W+X page permissions at {page}"
+              loaded.append((entry,maps,stacks,relro))
+              print(f"ELF segment hardening PASS: RELRO={relro}; relocation evidence logged above; no dynamic dependency or W+X pages")
+          assert loaded[0]==loaded[1], "SDK package changed mapped bytes, entry or segment properties"
+          print("Pre/post package mapped ELF contents equivalent (only section-table coordinates normalized)")
+          PY
+          extracted="$qa/extracted/usr/bin/cudy-monitor-pro"
+          ulimit -c 0
+          for probe in "$binary" "$extracted"; do
+            timeout 20 qemu-aarch64 -cpu cortex-a53 "$probe" --version > "$qa/version.txt"
+            test "$(cat "$qa/version.txt")" = 'cudy-monitor-pro 1.3.0'
+            timeout 20 qemu-aarch64 -cpu cortex-a53 "$probe" --sensor-probe > "$qa/sensor.json"
+            python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$qa/sensor.json"
+          done
+          echo 'Pre/post ELF actual QEMU version and sensor probes PASS'
+          test "$(cat "$qa/version.txt")" = 'cudy-monitor-pro 1.3.0'
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$qa/sensor.json"
+          sha256sum "$binary" "$extracted" "$qa/$name"
+          stat --printf='QA native APK bytes=%s\n' "$qa/$name"
+          test -z "$(find "$qa" -name '*.private.pem' -print)"
+          echo "Native APK validation PASS $arch; test signer only; no install, production signature, artifact upload, OTA or hardware approval"
+      - name: Ensure tracked candidate bytes unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = '45122c3db8432c79fd80cbb12200231dddb054d6'
+          git diff --exit-code
+  mipsel-native-validation-only:
+    if: github.repository == 'stub11/cudy-monitor-pro' && github.ref == 'refs/heads/qa/monitor-pro-20270101' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     env:
       CARGO_NET_RETRY: '2'
       CARGO_HTTP_TIMEOUT: '40'
@@ -146,7 +424,7 @@ jobs:
           set -euo pipefail
           cargo +nightly-2026-11-25 generate-lockfile
           echo '8e29ba5ccbce1aff278abafe2c4d46e968dc8fe0995d0d3bd7221573e0522976  Cargo.lock' | sha256sum -c -
-      - name: Build exact MIPSEL ELF, no APK or published artifact
+      - name: Build exact MIPSEL non-PIE validation ELF (no publication)
         working-directory: cudy-monitor
         shell: bash
         run: |
@@ -184,6 +462,191 @@ jobs:
           fi
           python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$RUNNER_TEMP/sensor-probe.json"
           echo 'MIPSEL ELF and QEMU 24Kc smoke PASS (no physical router)'
+      - name: Native SDK build and isolated signed package QA (no installation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          test "$(id -u)" != 0
+          sdk="$RUNNER_TEMP/mips-sdk"
+          arch='mipsel_24kc'
+          target='mipsel-unknown-linux-musl'
+          binary="$GITHUB_WORKSPACE/cudy-monitor/target/$target/release/cudy-monitor-pro"
+          prior='1eae2e7fe56a45d17755170fb8afe3fdf2dc7c694f80c2f3f1c1d4b7b0cd5330'
+          actual="$(sha256sum "$binary" | awk '{print $1}')"
+          if test "$actual" = "$prior"; then echo 'Rebuilt ELF matches prior CI SHA256'; else echo "Rebuilt ELF SHA256 differs from prior $prior; full ABI and runtime checks required: $actual"; fi
+          qa="$(mktemp -d "$RUNNER_TEMP/native-apk-qa.XXXXXXXX")"
+          mkdir "$qa/root" "$qa/keys" "$qa/wrong-keys" "$qa/no-keys" "$qa/extracted"
+          trap 'rm -f -- "$qa/sign.private.pem" "$qa/wrong.private.pem"' EXIT
+          test "$(sed -n 's/^version = "\([^"]*\)"$/\1/p' cudy-monitor/Cargo.toml)" = 1.3.0
+          grep -Fx 'PKG_VERSION:=1.3.0' packaging/openwrt/Makefile
+          grep -Fx 'PKG_RELEASE:=1' packaging/openwrt/Makefile
+          for script in packaging/openwrt/files/cudy-monitor-pro.init packaging/openwrt/files/cudy-monitor-lan packaging/openwrt/files/update-native.sh cudy-monitor/scripts/detect-lan.sh; do sh -n "$script"; done
+          python3 tests/test-openwrt-apk-metadata.py
+          mkdir -p "$sdk/package/cudy-monitor-pro/files"
+          cp packaging/openwrt/Makefile "$sdk/package/cudy-monitor-pro/Makefile"
+          cp packaging/openwrt/files/cudy-monitor-pro.init packaging/openwrt/files/cudy-monitor-lan packaging/openwrt/files/update-native.sh "$sdk/package/cudy-monitor-pro/files/"
+          cp cudy-monitor/scripts/detect-lan.sh "$sdk/package/cudy-monitor-pro/files/detect-lan.sh"
+          cp "$binary" "$sdk/package/cudy-monitor-pro/files/cudy-monitor-pro"
+          cmp "$binary" "$sdk/package/cudy-monitor-pro/files/cudy-monitor-pro"
+          cmp packaging/openwrt/Makefile "$sdk/package/cudy-monitor-pro/Makefile"
+          (
+            cd "$sdk"
+            umask 022 # Native SDK generated metadata must retain standard file modes.
+            printf '\nCONFIG_PACKAGE_cudy-monitor-pro=y\n' >> .config
+            make defconfig
+            grep -Fx "CONFIG_TARGET_ARCH_PACKAGES=\"$arch\"" .config
+            grep -Fx 'CONFIG_PACKAGE_cudy-monitor-pro=y' .config
+            make package/cudy-monitor-pro/compile V=s -j2
+          )
+          name=cudy-monitor-pro-1.3.0-r1.apk
+          mapfile -t packages < <(find "$sdk/bin/packages" -type f -name "$name")
+          test "${#packages[@]}" = 1
+          case "${packages[0]}" in "$sdk/bin/packages/$arch/"*/"$name") ;; *) echo 'Wrong package output architecture path'; exit 1;; esac
+          mapfile -t staged < <(find "$sdk/build_dir" -type f -path "*/ipkg-$arch/cudy-monitor-pro/usr/bin/cudy-monitor-pro")
+          test "${#staged[@]}" = 1
+          sdk_binary="${staged[0]}"
+          sha256sum "$sdk_binary"
+          if cmp -s "$binary" "$sdk_binary"; then echo "SDK staging ELF matches exact Rust build"; else echo "SDK official package strip changed ELF bytes; executable segment equivalence and full post-extract QA mandatory"; fi
+          apk="$sdk/staging_dir/host/bin/apk"
+          test -x "$apk"
+          "$apk" --version | tee "$qa/apk-version.txt"
+          grep -E 'apk-tools 3\.0\.5([,[:space:]]|$)' "$qa/apk-version.txt"
+          cp "${packages[0]}" "$qa/unsigned.apk"
+          cp "$qa/unsigned.apk" "$qa/$name"
+          sha256sum "$qa/unsigned.apk"
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$qa/sign.private.pem"
+          openssl pkey -in "$qa/sign.private.pem" -pubout -out "$qa/keys/qa.pub"
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$qa/wrong.private.pem"
+          openssl pkey -in "$qa/wrong.private.pem" -pubout -out "$qa/wrong-keys/wrong.pub"
+          openssl pkey -pubin -in "$qa/keys/qa.pub" -outform DER | sha256sum
+          # Only adbsign accepts unsigned input. Strict verify/extract never do.
+          base=("$apk" --network=no --logfile=no --root "$qa/root")
+          "$apk" --network=no --logfile=no --root "$qa/root" --keys-dir "$qa/no-keys" --allow-untrusted adbsign --reset-signatures --sign-key "$qa/sign.private.pem" "$qa/$name"
+          strict=("${base[@]}" --keys-dir "$qa/keys")
+          timeout 20 "${strict[@]}" verify "$qa/$name"
+          echo 'Native APK embedded signature verification PASS (disposable QA public key only)'
+          if timeout 20 "${base[@]}" --keys-dir "$qa/wrong-keys" verify "$qa/$name"; then echo 'Wrong signer accepted'; exit 1; else rc=$?; test "$rc" = 1; fi
+          if timeout 20 "${base[@]}" --keys-dir "$qa/no-keys" verify "$qa/$name"; then echo 'Untrusted signer accepted'; exit 1; else rc=$?; test "$rc" = 1; fi
+          python3 - "$qa/$name" "$qa/tampered.apk" "$qa/truncated.apk" <<'PY'
+          from pathlib import Path
+          import sys
+          src=bytearray(Path(sys.argv[1]).read_bytes())
+          assert 8192 < len(src) <= 16*1024*1024
+          Path(sys.argv[3]).write_bytes(src[:-4096])
+          src[len(src)//2] ^= 0x80
+          Path(sys.argv[2]).write_bytes(src)
+          PY
+          for bad in "$qa/tampered.apk" "$qa/truncated.apk"; do
+            if timeout 20 "${strict[@]}" verify "$bad"; then echo 'Tampered package accepted'; exit 1; else rc=$?; test "$rc" = 1; fi
+          done
+          echo 'Wrong/absent signer and tampered/truncated package rejection PASS'
+          rm -f -- "$qa/sign.private.pem" "$qa/wrong.private.pem"
+          python3 scripts/inspect-openwrt-apk-metadata.py --apk-tool "$apk" --artifact "$qa/$name" --version 1.3.0-r1 --arch "$arch" > "$qa/metadata.json"
+          cat "$qa/metadata.json"
+          # Native extract only, not apk add or scriptlet execution.
+          timeout 30 "${strict[@]}" extract --destination "$qa/extracted" --no-chown "$qa/$name"
+          python3 - "$qa/metadata.json" "$qa/extracted" "$sdk_binary" <<'PY'
+          from pathlib import Path
+          import hashlib,json,stat,sys
+          metadata=json.loads(Path(sys.argv[1]).read_text())
+          root=Path(sys.argv[2])
+          source={
+            "etc/init.d/cudy-monitor-pro":Path("packaging/openwrt/files/cudy-monitor-pro.init"),
+            "usr/bin/cudy-monitor-lan":Path("packaging/openwrt/files/cudy-monitor-lan"),
+            "usr/bin/cudy-monitor-pro":Path(sys.argv[3]),
+            "usr/share/cudy-monitor-pro/detect-lan.sh":Path("cudy-monitor/scripts/detect-lan.sh"),
+            "usr/share/cudy-monitor-pro/update-native.sh":Path("packaging/openwrt/files/update-native.sh"),
+          }
+          filelist="lib/apk/packages/cudy-monitor-pro.list"
+          expected=set(source)|{filelist}
+          paths=set()
+          for f in root.rglob("*"):
+              assert not f.is_symlink() and (f.is_dir() or f.is_file())
+              if f.is_file(): paths.add(f.relative_to(root).as_posix())
+          assert paths==expected==set(metadata["owned_file_sha256"])
+          for name in sorted(expected):
+              f=root/name
+              assert stat.S_IMODE(f.stat().st_mode)==(0o644 if name==filelist else 0o755)
+              sha=hashlib.sha256(f.read_bytes()).hexdigest()
+              assert sha==metadata["owned_file_sha256"][name], name
+              if name in source: assert f.read_bytes()==source[name].read_bytes(), f"SDK package bytes differ from staged source: {name}"
+              print(f"extracted {name} sha256={sha}")
+          assert (root/filelist).read_text().splitlines()==sorted("/"+p for p in source)
+          assert set(metadata["scriptlet_sha256"])=={"post-install","post-upgrade","pre-deinstall"}
+          assert metadata["install_authorized"] is False
+          print("Six native owned files and modes, four shipped shell files, three hook syntax/guards and metadata hashes PASS")
+          PY
+          python3 - "$binary" "$qa/extracted/usr/bin/cudy-monitor-pro" "$arch" <<'PY'
+          import hashlib,re,subprocess,sys
+          from pathlib import Path
+          arch=sys.argv[3]
+          loaded=[]
+          for path in sys.argv[1:3]:
+              header=subprocess.check_output(["readelf","-hW",path],text=True)
+              ph=subprocess.check_output(["readelf","-lW",path],text=True)
+              dyn=subprocess.check_output(["readelf","-dW",path],text=True)
+              rel=subprocess.check_output(["readelf","-rW",path],text=True)
+              print(header);print(ph);print(dyn);print(rel[:4000])
+              assert "(NEEDED)" not in dyn
+              assert re.search(r"Type:\s+EXEC",header)
+              assert "little endian" in header
+              assert re.search(r"Machine:\s+"+("AArch64" if arch=="aarch64_cortex-a53" else "MIPS"),header)
+              assert ("ELF64" if arch=="aarch64_cortex-a53" else "ELF32") in header
+              if arch=="mipsel_24kc":
+                  assert re.search(r"Flags:.*o32.*mips32r2",header,re.I)
+                  attrs=subprocess.check_output(["readelf","-AW",path],text=True)
+                  print(attrs);assert re.search(r"FP ABI:\s*Soft float",attrs,re.I)
+              entry=int(re.search(r"Entry point address:\s*(0x[0-9a-fA-F]+)",header).group(1),16)
+              segs=[]; stacks=[]; relro=[]; maps=[]
+              data=bytearray(Path(path).read_bytes())
+              # SDK strip may adjust only ELF section-table coordinates; preserve
+              # all mapped bytes and program headers outside those fields.
+              assert data[:4]==b"\x7fELF"
+              fields=((40,48),(58,64)) if data[4]==2 else ((32,36),(46,52))
+              for start,end in fields: data[start:end]=b"\0"*(end-start)
+              for line in ph.splitlines():
+                  p=line.split()
+                  if len(p)<8 or not p[1].startswith("0x"): continue
+                  kind=p[0]
+                  assert kind not in {"INTERP","DYNAMIC"},kind
+                  flags=set("".join(p[6:-1]))
+                  off,va,fs,mem,align=int(p[1],16),int(p[2],16),int(p[4],16),int(p[5],16),int(p[-1],16)
+                  if kind=="LOAD" and mem:
+                      assert not {"W","E"}<=flags and fs<=mem and off+fs<=len(data)
+                      segs.append((va,va+mem,flags,align))
+                      maps.append((off,va,fs,mem,sorted(flags),align,hashlib.sha256(data[off:off+fs]).hexdigest()))
+                  if kind=="GNU_STACK": stacks.append(flags)
+                  if kind=="GNU_RELRO": relro.append((va,mem))
+              assert len(stacks)==1 and "E" not in stacks[0],stacks
+              assert segs and any(lo<=entry<hi and "E" in f for lo,hi,f,a in segs)
+              for page in {4096,max([4096]+[a for lo,hi,f,a in segs])}:
+                  assert page<=65536 and page&(page-1)==0
+                  rounded=[(lo//page*page, (hi+page-1)//page*page, f) for lo,hi,f,a in segs]
+                  for lo,hi,f in rounded:
+                      for lj,hj,g in rounded:
+                          assert not (max(lo,lj)<min(hi,hj) and {"W","E"}<=f|g),f"conflicting W+X page permissions at {page}"
+              loaded.append((entry,maps,stacks,relro))
+              print(f"ELF segment hardening PASS: RELRO={relro}; relocation evidence logged above; no dynamic dependency or W+X pages")
+          assert loaded[0]==loaded[1], "SDK package changed mapped bytes, entry or segment properties"
+          print("Pre/post package mapped ELF contents equivalent (only section-table coordinates normalized)")
+          PY
+          extracted="$qa/extracted/usr/bin/cudy-monitor-pro"
+          ulimit -c 0
+          for probe in "$binary" "$extracted"; do
+            timeout 20 qemu-mipsel -cpu 24Kc "$probe" --version > "$qa/version.txt"
+            test "$(cat "$qa/version.txt")" = 'cudy-monitor-pro 1.3.0'
+            timeout 20 qemu-mipsel -cpu 24Kc "$probe" --sensor-probe > "$qa/sensor.json"
+            python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$qa/sensor.json"
+          done
+          echo 'Pre/post ELF actual QEMU version and sensor probes PASS'
+          test "$(cat "$qa/version.txt")" = 'cudy-monitor-pro 1.3.0'
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$qa/sensor.json"
+          sha256sum "$binary" "$extracted" "$qa/$name"
+          stat --printf='QA native APK bytes=%s\n' "$qa/$name"
+          test -z "$(find "$qa" -name '*.private.pem' -print)"
+          echo "Native APK validation PASS $arch; test signer only; no install, production signature, artifact upload, OTA or hardware approval"
       - name: Ensure tracked candidate bytes unchanged
         if: always()
         shell: bash
