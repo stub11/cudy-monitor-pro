@@ -97,6 +97,48 @@ jobs:
           test "$(grep -ci 'Flags:.*o32.*mips32r2' "$RUNNER_TEMP/unwind-elf")" = 8
           sha256sum "$libdir"/*.o "$libdir/libunwind.a"
           printf '%s\n' "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS=$CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS -L native=$libdir" >> "$GITHUB_ENV"
+      - name: Controlled SDK CRT static PIE versus non-PIE diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cc="$CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER"
+          qemu-mipsel --version
+          printf '#include <stdio.h>\nint main(void){puts("sdk-crt-ok");return 0;}\n' > "$RUNNER_TEMP/crt-test.c"
+          common=(-march=24kc -mabi=32 -msoft-float)
+          # Diagnostic-only PIE control. Capture actual compiler/emulator exit status.
+          if "$cc" "${common[@]}" -static-pie -### "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-pie" 2> "$RUNNER_TEMP/crt-pie-link.txt"; then :; else echo "SDK C static-PIE linker-plan diagnostic exit=$?"; fi
+          sed -n '1,40p' "$RUNNER_TEMP/crt-pie-link.txt"
+          if "$cc" "${common[@]}" -static-pie "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-pie"; then
+            readelf -h -l -r "$RUNNER_TEMP/crt-pie" > "$RUNNER_TEMP/crt-pie-elf.txt"
+            sed -n '1,100p' "$RUNNER_TEMP/crt-pie-elf.txt"
+            if timeout 20 qemu-mipsel -strace -cpu 24Kc "$RUNNER_TEMP/crt-pie" > "$RUNNER_TEMP/crt-pie-out.txt" 2> "$RUNNER_TEMP/crt-pie-trace.txt"; then
+              echo 'SDK C static-PIE diagnostic completed'; cat "$RUNNER_TEMP/crt-pie-out.txt"
+            else
+              rc=$?; echo "SDK C static-PIE diagnostic exit=$rc"
+            fi
+            sed -n '1,40p' "$RUNNER_TEMP/crt-pie-trace.txt"
+          else
+            rc=$?; echo "SDK C static-PIE compile diagnostic exit=$rc"
+          fi
+          # Non-PIE is the single separately justified diagnostic route; hard gate.
+          "$cc" "${common[@]}" -static -no-pie -### "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-static" 2> "$RUNNER_TEMP/crt-static-link.txt"
+          sed -n '1,40p' "$RUNNER_TEMP/crt-static-link.txt"
+          "$cc" "${common[@]}" -static -no-pie "$RUNNER_TEMP/crt-test.c" -o "$RUNNER_TEMP/crt-static"
+          file "$RUNNER_TEMP/crt-static" | grep -Ei 'ELF 32-bit LSB.*MIPS.*statically linked'
+          readelf -h -A -l -d -r "$RUNNER_TEMP/crt-static" > "$RUNNER_TEMP/crt-static-elf.txt"
+          sed -n '1,100p' "$RUNNER_TEMP/crt-static-elf.txt"
+          grep -E 'Type:.*EXEC' "$RUNNER_TEMP/crt-static-elf.txt"
+          grep -Ei 'Flags:.*o32.*mips32r2' "$RUNNER_TEMP/crt-static-elf.txt"
+          grep -Ei 'FP ABI:.*Soft float' "$RUNNER_TEMP/crt-static-elf.txt"
+          if grep -Eq 'INTERP|\(NEEDED\)' "$RUNNER_TEMP/crt-static-elf.txt"; then exit 1; fi
+          if timeout 20 qemu-mipsel -strace -cpu 24Kc "$RUNNER_TEMP/crt-static" > "$RUNNER_TEMP/crt-static-out.txt" 2> "$RUNNER_TEMP/crt-static-trace.txt"; then :; else
+            rc=$?; echo "SDK C static non-PIE control failed exit=$rc"; sed -n '1,80p' "$RUNNER_TEMP/crt-static-trace.txt"; exit "$rc"
+          fi
+          test "$(cat "$RUNNER_TEMP/crt-static-out.txt")" = sdk-crt-ok
+          echo 'SDK C static non-PIE QEMU 24Kc control PASS'
+          # Supported Rust StaticNoPicExe route; preserve static CRT, ABI and all other gates.
+          printf '%s\n' "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS=$CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS -C relocation-model=static" >> "$GITHUB_ENV"
       - name: Fail closed if regenerated lock differs
         working-directory: cudy-monitor
         shell: bash
@@ -127,11 +169,20 @@ jobs:
           grep -Ei 'Flags:.*o32.*mips32r2' "$RUNNER_TEMP/elf-mips"
           grep -Ei 'FP ABI:.*Soft float' "$RUNNER_TEMP/elf-mips"
           if grep -Eq 'INTERP|\(NEEDED\)' "$RUNNER_TEMP/elf-mips"; then echo 'Dynamic runtime dependency forbidden'; exit 1; fi
-          test "$(timeout 20 qemu-mipsel -cpu 24Kc "$binary" --version)" = 'cudy-monitor-pro 1.3.0'
-          timeout 20 qemu-mipsel -cpu 24Kc "$binary" --sensor-probe > "$RUNNER_TEMP/sensor-probe.json"
-          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$RUNNER_TEMP/sensor-probe.json"
+          grep -E 'Type:.*EXEC' "$RUNNER_TEMP/elf-mips"
+          readelf -r "$binary" > "$RUNNER_TEMP/elf-mips-rel.txt"
+          sed -n '1,40p' "$RUNNER_TEMP/elf-mips-rel.txt"
           sha256sum "$binary"
-          stat --printf='MIPSEL validation ELF bytes=%s\n' "$binary"
+          stat --printf='MIPSEL non-PIE validation ELF bytes=%s\n' "$binary"
+          ulimit -c 0
+          if timeout 20 qemu-mipsel -strace -cpu 24Kc "$binary" --version > "$RUNNER_TEMP/mips-version.txt" 2> "$RUNNER_TEMP/mips-version-trace.txt"; then :; else
+            rc=$?; echo "MIPSEL version probe failed exit=$rc"; sed -n '1,80p' "$RUNNER_TEMP/mips-version-trace.txt"; exit "$rc"
+          fi
+          test "$(cat "$RUNNER_TEMP/mips-version.txt")" = 'cudy-monitor-pro 1.3.0'
+          if timeout 20 qemu-mipsel -strace -cpu 24Kc "$binary" --sensor-probe > "$RUNNER_TEMP/sensor-probe.json" 2> "$RUNNER_TEMP/mips-sensor-trace.txt"; then :; else
+            rc=$?; echo "MIPSEL sensor probe failed exit=$rc"; sed -n '1,40p' "$RUNNER_TEMP/mips-sensor-trace.txt"; exit "$rc"
+          fi
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert set(p)=={"cpu","wifi","sensors"} and isinstance(p["sensors"],list)' "$RUNNER_TEMP/sensor-probe.json"
           echo 'MIPSEL ELF and QEMU 24Kc smoke PASS (no physical router)'
       - name: Ensure tracked candidate bytes unchanged
         if: always()
