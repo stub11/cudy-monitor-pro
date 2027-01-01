@@ -56,6 +56,47 @@ jobs:
           test "$("${gccs[0]}" -dumpmachine)" = mipsel-openwrt-linux-musl
           test "$("${gccs[0]}" -dumpfullversion)" = 14.3.0
           printf '%s\n' "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=${gccs[0]}" "STAGING_DIR=$RUNNER_TEMP/mips-sdk/staging_dir" 'CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C link-self-contained=no -C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - name: Build official Rust-source LLVM libunwind static archive for exact SDK ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc="$CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER"
+          ar="${cc%gcc}ar"
+          test -x "$cc"
+          test -x "$ar"
+          sysroot="$(rustup run nightly-2026-11-25 rustc --print sysroot)"
+          unwind="$sysroot/lib/rustlib/src/rust/src/llvm-project/libunwind"
+          test -d "$unwind/include"
+          test -d "$unwind/src"
+          (cd "$unwind" && find include src -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
+          libdir="$RUNNER_TEMP/rust-official-unwind-mipsel"
+          mkdir "$libdir"
+          common=(-O3 -fPIC -march=24kc -mabi=32 -msoft-float -fstrict-aliasing -funwind-tables -fvisibility=hidden -D_LIBUNWIND_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBUNWIND_IS_NATIVE_ONLY=1 -I"$unwind/include")
+          for src in Unwind-sjlj.c UnwindLevel1-gcc-ext.c UnwindLevel1.c; do
+            test -f "$unwind/src/$src"
+            sha256sum "$unwind/src/$src"
+            "$cc" "${common[@]}" -std=c99 -c "$unwind/src/$src" -o "$libdir/$src.o"
+          done
+          for src in UnwindRegistersRestore.S UnwindRegistersSave.S; do
+            test -f "$unwind/src/$src"
+            sha256sum "$unwind/src/$src"
+            "$cc" "${common[@]}" -c "$unwind/src/$src" -o "$libdir/$src.o"
+          done
+          for src in Unwind-EHABI.cpp Unwind-seh.cpp libunwind.cpp; do
+            test -f "$unwind/src/$src"
+            sha256sum "$unwind/src/$src"
+            "$cc" "${common[@]}" -std=c++11 -nostdinc++ -fno-exceptions -fno-rtti -c "$unwind/src/$src" -o "$libdir/$src.o"
+          done
+          "$ar" rcsD "$libdir/libunwind.a" "$libdir"/*.o
+          test "$("$ar" t "$libdir/libunwind.a" | wc -l)" = 8
+          LC_ALL=C readelf -h -A "$libdir/libunwind.a" > "$RUNNER_TEMP/unwind-elf"
+          cat "$RUNNER_TEMP/unwind-elf"
+          test "$(grep -c 'Class:.*ELF32' "$RUNNER_TEMP/unwind-elf")" = 8
+          test "$(grep -c 'Data:.*little endian' "$RUNNER_TEMP/unwind-elf")" = 8
+          test "$(grep -c 'Machine:.*MIPS' "$RUNNER_TEMP/unwind-elf")" = 8
+          test "$(grep -ci 'Flags:.*o32.*mips32r2' "$RUNNER_TEMP/unwind-elf")" = 8
+          sha256sum "$libdir"/*.o "$libdir/libunwind.a"
+          printf '%s\n' "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS=$CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS -L native=$libdir" >> "$GITHUB_ENV"
       - name: Fail closed if regenerated lock differs
         working-directory: cudy-monitor
         shell: bash
